@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "snn_match"
+version = "0.1.0"
+description = "Tools for SNN similarity model project"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "obspy>=1.4.0,<1.5",  # eqcorrscan 0.5.2 breaks on obspy 1.5 (UTCDateTime.__dict__)
+    "eqcorrscan>=0.5.2",
+    "pyyaml>=6.0",
+    "matplotlib>=3.5",
+    "numpy",
+    "h5py>=3.0",
+    "tensorflow>=2.12",
+    "earthscope-sdk>=1.0",
+    "earthscope-cli>=1.0",
+]
+
+[project.scripts]
+snn-match = "snn_match.cli:main"
+fetch-wf = "snn_match.cli:fetch_wf"
+fetch-wf-events = "snn_match.cli:fetch_wf_events"
+fetch-sta = "snn_match.cli:fetch_sta"
+fetch-sta-rand = "snn_match.cli:fetch_sta_rand"
+calculate-cc = "snn_match.cli:calculate_cc"
+report-cc = "snn_match.cli:report_cc"
+create-dataset = "snn_match.cli:create_dataset"
+
+[tool.setuptools]
+packages = ["snn_match"]

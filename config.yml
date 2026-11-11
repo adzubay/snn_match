@@ -1,0 +1,55 @@
+# Config for fetch-sta / fetch-sta-rand / fetch-wf; each uses the keys it needs.
+# Always quote net/sta/chan/loc values (a bare * is a YAML alias, and 00 is a number).
+
+client: "IRIS"            # data centre name (IRIS, USGS, GFZ, ...) or a full base URL
+earthscope_auth: "auto"   # send EarthScope token: auto | true | false
+
+# Geographic box (all optional)
+minlat: 33.0
+maxlat: 37.0
+minlon: -120.0
+maxlon: -115.0
+
+# Time window (UTC, ISO 8601)
+starttime: "2024-01-01T00:00:00"
+endtime: "2024-01-02T00:00:00"
+
+# Channel selection: wildcards (* ?) and comma-separated lists allowed
+net: "CI"
+sta: "*"
+chan: "BH?,HH?"
+loc: "*"                  # use "--" for an empty location code
+
+# Station metadata
+level: "response"         # network | station | channel | response
+staxml: "output/stations.xml"   # written by fetch-sta; read by fetch-wf
+
+# Waveforms
+outdir: "output"          # waveforms go to <outdir>/waveforms/NET/STA/
+format: "MSEED"           # waveform output format
+chunk: 86400              # seconds per waveform request
+
+# Event snippets (fetch-wf-events), processed in memory before writing
+catalog: "output/catalog.xml"   # must be QuakeML with P picks (snippets are cut around them)
+pre_pick: 5               # seconds before the P arrival
+post_pick: 25             # seconds after the P arrival
+freqmin: 2.0              # bandpass (Hz)
+freqmax: 10.0
+sr: 100                   # output sample rate (Hz); resampled if the data differ
+# edge_pad: 2             # s fetched beyond each end for the taper/filter (default 3/freqmin, >= 2)
+# dist_cut: 100           # max event-station distance (km); default no limit
+# jobs: 4                 # parallel requests (capped at 5 for EarthScope)
+
+# Cross-correlation (calculate-cc / report-cc); uses the processed snippets as they are
+# cc_pre: 4.5             # window start, s before P (default pre_pick - cc_max_shift)
+# cc_post: 24.5           # window end, s after P (default post_pick - cc_max_shift)
+cc_max_shift: 0.5         # max lag either way (s)
+cc_individual_shifts: false   # true: each channel finds its own lag
+
+# Triplet dataset (create-dataset)
+dataset: "output/dataset.h5"
+pos_cc: 0.8               # anchor-positive: cc >= pos_cc
+neg_cc: 0.5               # negative: cc < neg_cc with both anchor and positive
+neg_per_pos: 10           # negatives per (anchor, positive) ordering
+val_fraction: 0.2         # fraction of events (with a positive pair) held out for validation
+# seed: 1                 # fixes the split and negative draws (default random, logged)

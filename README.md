@@ -1,2 +1,74 @@
 # snn_match
 Tools for SNN similarity model project
+
+## Install
+
+```bash
+pip install -e .
+```
+
+eqcorrscan needs FFTW and is easiest to install from conda-forge first. eqcorrscan 0.5.2 does not work
+with obspy 1.5, so obspy is pinned below 1.5. obspy 1.4 still imports `pkg_resources`, so keep
+setuptools below 81:
+
+```bash
+conda create -n snn_match -c conda-forge python=3.12 eqcorrscan=0.5.2 "obspy<1.5" "setuptools<81"
+conda activate snn_match
+pip install -e .
+```
+
+## Download
+
+All commands take one YAML config (see `config.yml`). `snn-match -h` lists them; `fetch-sta config.yml`
+and `snn-match fetch-sta config.yml` are the same.
+
+```bash
+fetch-sta      config.yml   # station metadata -> StationXML (`staxml`, default <outdir>/stations.xml)
+fetch-sta-rand config.yml   # same, but only N random stations (prompts for N)
+fetch-wf       config.yml   # waveforms -> <outdir>/waveforms/NET/STA/NET.STA.LOC.CHA__start__end.mseed
+fetch-wf-events config.yml  # 3-component P snippets per event/station -> <outdir>/waveforms/<event>_<NET>.<STA>.mseed
+```
+
+## Cross-correlation
+
+```bash
+calculate-cc   config.yml   # cc of every event pair at each station -> <outdir>/cc/cc_values.csv
+report-cc      config.yml   # distribution + high/low examples -> <outdir>/reports/cc_*.png
+create-dataset config.yml   # triplets + validation pairs -> <outdir>/dataset.h5
+```
+
+`fetch-wf` reads stations from the local StationXML if it exists (else queries the station service),
+splits `starttime`–`endtime` into `chunk`-second requests, and skips files already present.
+
+Requests to EarthScope (`client: IRIS`) send your EarthScope token if you have run `es login`, so they
+count against your account quota. Set `earthscope_auth: true` to require it, or `false` to never send it.
+
+`fetch-wf-events` reads a QuakeML `catalog` and cuts `[P - pre_pick, P + post_pick]` at each station.
+Each request is padded by `edge_pad` s. In memory the data are demeaned, detrended, tapered over the
+padding only, bandpassed (`freqmin`-`freqmax`) and resampled to `sr` if needed, then cut to the exact
+window. `waveforms/processing.json` records the settings. The P
+time is the event's P pick at that station in the QuakeML; stations without one are skipped. Requests are batched per event and run in parallel within EarthScope's limits. An index
+of every snippet is written to `<outdir>/event_waveforms.csv`. Run `fetch-wf-events -h` for details.
+
+`calculate-cc` bandpasses each snippet (`freqmin`/`freqmax`) and correlates every pair of events at a
+station with eqcorrscan's `cross_chan_correlation`. The value is the normalised correlation of Z, N/1 and
+E/2 at the best lag within ±`cc_max_shift` s, averaged over the channels. `report-cc` plots the
+distribution (overall, per station, and against hypocentre separation) and overlays the 4 highest- and
+4 lowest-correlation event pairs. Run `calculate-cc -h` and `report-cc -h` for details.
+
+`create-dataset` builds a siamese-network dataset. At each station, training triplets combine an
+anchor, a positive (cc >= `pos_cc`) and a negative (cc < `neg_cc` with both of them). Both orderings
+of each positive pair are used, each with up to `neg_per_pos` negatives. Every window is stored once
+in `X`, and triplets are only indices into it. A `val_fraction` of events is held out entirely. Their
+windows form validation pairs with high-cc (label 1) and low-cc (label 0) partners, which can be
+training windows, so you can compare embedding distances for unseen events. See `create-dataset -h`
+for the HDF5 layout.
+
+```python
+import h5py
+with h5py.File("output/dataset.h5") as f:
+    X = f["X"]                          # [n_windows, npts, 3], peak-normalised
+    a, p, n = f["train/triplets"][0]    # window indices
+    anchor, positive, negative = X[a], X[p], X[n]
+    q, r = f["val/pairs"][0]; same = f["val/label"][0]  # held-out query vs reference
+```
