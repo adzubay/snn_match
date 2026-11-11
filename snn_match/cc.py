@@ -106,7 +106,47 @@ def correlation_traces(st, params):
 # ---------------------------------------------------------------------------
 # Correlation
 # ---------------------------------------------------------------------------
-def _station_pairs(streams, events, params, cores):
+def _fmt_time(seconds: float) -> str:
+    seconds = int(round(seconds))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}h{m:02d}m{s:02d}s" if h else f"{m}m{s:02d}s" if m else f"{s}s"
+
+
+class _Progress:
+    """Logs pairs done / total, rate and estimated time left, at most every ``every`` s.
+
+    The total is the number of event pairs implied by the snippet index; it is lowered as
+    unusable snippets are found, so the estimate tightens as the run goes on.
+    """
+
+    def __init__(self, total: int, every: float = 30.0):
+        self.total = total
+        self.done = 0
+        self.every = every
+        self.t0 = self.t_last = time.monotonic()
+
+    def reduce_total(self, n: int) -> None:
+        self.total = max(self.done, self.total - n)
+
+    def add(self, n: int, station: str = "") -> None:
+        self.done += n
+        now = time.monotonic()
+        if now - self.t_last >= self.every:
+            self.log(station)
+            self.t_last = now
+
+    def log(self, station: str = "") -> None:
+        elapsed = time.monotonic() - self.t0
+        rate = self.done / elapsed if elapsed > 0 else 0.0
+        left = (self.total - self.done) / rate if rate > 0 else float("nan")
+        pct = 100.0 * self.done / self.total if self.total else 100.0
+        log.info("%s%d/%d pairs (%.1f%%), %.0f pairs/s, elapsed %s, about %s left",
+                 f"{station}: " if station else "", self.done, self.total, pct, rate,
+                 _fmt_time(elapsed), _fmt_time(left) if left == left else "?")
+
+
+def _station_pairs(streams, events, params, cores, progress=None, station=""):
     """Yield (event_1, event_2, cc, shift, shifts) for every pair of prepared streams."""
     from eqcorrscan.utils.clustering import cross_chan_correlation
 
@@ -118,6 +158,8 @@ def _station_pairs(streams, events, params, cores):
             streams[i], others, shift_len=shift_len,
             allow_individual_trace_shifts=individual, xcorr_func="fftw",
             concurrency="concurrent", cores=cores)
+        if progress is not None:
+            progress.add(len(others), station)
         for j, (c, shifts) in enumerate(zip(coh, pos)):
             if not np.isfinite(c):
                 continue
@@ -143,11 +185,17 @@ def calculate_cc(cfg) -> int:
     tmp = values.with_suffix(".csv.part")
     n_pairs = n_skipped = 0
     t_start = time.monotonic()
+    total = sum(len(r) * (len(r) - 1) // 2 for r in by_station.values())
+    progress = _Progress(total)
+    log.info("%d snippets at %d stations: %d event pairs to correlate (window P-%g s to P+%g s, "
+             "lag +-%g s, %d threads); progress every 30 s", len(rows), len(by_station), total,
+             params["cc_pre"], params["cc_post"], params["max_shift"], cores)
     with open(tmp, "w", newline="") as fh:
         writer = csv.writer(fh)
         writer.writerow(CC_COLUMNS)
         for k, (code, srows) in enumerate(sorted(by_station.items()), 1):
             srows.sort(key=lambda r: r["origin_time"])
+            t_read = time.monotonic()
             streams, events = [], []
             for r in srows:
                 st = read_snippet(r, params)
@@ -156,17 +204,24 @@ def calculate_cc(cfg) -> int:
                     continue
                 streams.append(st)
                 events.append(r["event_id"])
+            n_all, n_ok = len(srows), len(streams)
+            progress.reduce_total(n_all * (n_all - 1) // 2 - n_ok * (n_ok - 1) // 2)
             if len(streams) < 2:
                 log.info("[%d/%d] %s: %d usable snippet(s); no pairs", k, len(by_station), code,
                          len(streams))
                 continue
+            log.info("[%d/%d] %s: read %d snippets (%.0f s); correlating %d pairs", k,
+                     len(by_station), code, n_ok, time.monotonic() - t_read,
+                     n_ok * (n_ok - 1) // 2)
             n = 0
-            for ev1, ev2, c, shift, shifts in _station_pairs(streams, events, params, cores):
+            for ev1, ev2, c, shift, shifts in _station_pairs(streams, events, params, cores,
+                                                             progress, code):
                 writer.writerow([code, ev1, ev2, f"{c:.5f}", f"{shift:.4f}", shifts])
                 n += 1
             n_pairs += n
-            log.info("[%d/%d] %s: %d snippets, %d pairs (%.0f s)", k, len(by_station), code,
-                     len(streams), n, time.monotonic() - t_start)
+            log.info("[%d/%d] %s: done, %d pairs (%s since start)", k, len(by_station), code,
+                     n, _fmt_time(time.monotonic() - t_start))
+            progress.log()
     tmp.replace(values)
 
     meta = dict(params, index=str(index_path(cfg)),

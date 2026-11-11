@@ -45,11 +45,25 @@ COMMANDS = {
     "fetch-sta-rand": ("Download metadata for N random stations among those the YAML config "
                        "selects (prompts for N).",
                        "stations:fetch_random_stations"),
+    "fetch-cat": ("Download an event catalog described by a YAML config (QuakeML + CSV; "
+                  "picks with include_picks: true), in cat_chunk-day requests.",
+                  "catalog:fetch_catalog"),
+    "filter-cat": ("Write a copy of the QuakeML catalog with only the picks (and their arrivals, "
+                   "amplitudes and station magnitudes) from stations in the StationXML.",
+                   "catalog:filter_catalog"),
     "fetch-wf": ("Download waveform data described by a YAML config.",
                  "waveforms:fetch_waveforms"),
     "fetch-wf-events": ("Download a 3-component snippet around the P arrival of every QuakeML "
                         "catalog event at every station (pre_pick / post_pick seconds).",
                         "events:fetch_event_waveforms"),
+    "cut-wf": ("Like fetch-wf-events, but cut the P snippets from local continuous waveforms "
+               "(e.g. day files from fetch-wf) instead of downloading them.",
+               "cut:cut_event_waveforms"),
+    "report-sta": ("Map the downloaded stations and list their codes.",
+                   "reports:report_stations"),
+    "report-cat": ("Map the downloaded events and plot magnitude vs. time; with a QuakeML catalog "
+                   "with picks, also S-P times per station and vs. distance.",
+                   "reports:report_catalog"),
     "calculate-cc": ("Cross-correlate the fetch-wf-events snippets of every pair of events at "
                      "each station (eqcorrscan, 3-component) and save the values.",
                      "cc:calculate_cc"),
@@ -87,8 +101,11 @@ processing  In memory, before writing: merge (gaps -> not written); check that t
           different settings (or a directory of older raw snippets) is refused.
 speed     One bulk request per event for up to 50 stations, `jobs` requests in
           parallel (default 4; capped at 5 for EarthScope, its concurrent-connection
-          limit), request starts spaced >= 0.15 s apart, and all threads back off
-          when the server answers 429 (too many requests).
+          limit; 2 for SCEDC, whose connection pool is shared by all users), request
+          starts spaced >= 0.15 s apart, and all threads pause together (30 s, 60 s,
+          ... up to 2 min, 6 attempts) when the server is busy: HTTP 429, 503, or
+          SCEDC's "STP clients exceeded". Requests that still fail are logged; re-run
+          to fill them in (existing files are skipped).
 output    <outdir>/waveforms/<event_id>_<NET>.<STA>.<ext>, one file with the three
           traces, event_id taken from the QuakeML resource id. Existing files are
           skipped, so an interrupted run can be restarted. <outdir>/event_waveforms.csv
@@ -149,8 +166,9 @@ val       Each held-out window with at least one cc >= pos_cc partner at its sta
           is a query. It is paired with all those partners (label 1; partners may be
           training windows) and with up to neg_per_pos partners with cc < neg_cc
           (label 0). Encode both windows of a pair and compare their distance.
-storage   Each event-station window is stored once in X; triplets and pairs only
-          hold indices into it, however many triplets use a window.
+storage   Each event-station window with correlations is stored once in X (also
+          those in no triplet, so the reference catalogue is complete); triplets and
+          pairs only hold indices into it, however many triplets use a window.
 output    `dataset` (default <outdir>/dataset.h5), overwritten:
             X                  float32 [n_windows, npts, 3]  (Z, N/1, E/2), each window
                                divided by its peak |amplitude|
@@ -162,11 +180,49 @@ output    `dataset` (default <outdir>/dataset.h5), overwritten:
             val/pairs          int32 [m, 2] query, reference window indices
             val/cc, val/label  cc and 1 (cc >= pos_cc) / 0 (cc < neg_cc)
             val/ref_is_val     whether the reference is also a held-out window
+            val/all_pairs,     each query vs. every other window at its station
+              val/all_cc       with its cc (for ranking metrics)
           attrs: sr, pre_pick, post_pick, pos_cc, neg_cc, neg_per_pos, val_fraction,
           seed, val_events and the processing and cc settings (JSON).
 """
 
-EPILOGS = {"fetch-wf-events": FETCH_WF_EVENTS_EPILOG, "calculate-cc": CALCULATE_CC_EPILOG,
+FILTER_CAT_EPILOG = """\
+input     `catalog` (QuakeML) and the StationXML (`staxml`, default
+          <outdir>/stations.xml). A station is kept if its NET.STA is in the
+          StationXML (any location or channel).
+removed   Picks from other stations, and what refers to them: origin arrivals of
+          removed picks, amplitudes and station magnitudes of other stations (or of
+          removed picks/amplitudes), and magnitude contributions of removed station
+          magnitudes. Events, origins and magnitudes are kept, including events left
+          with no picks (the log counts them).
+output    <catalog>_filt.xml next to the input (overwritten; the input is left
+          unchanged). Point `catalog` at it for fetch-wf-events.
+
+required config keys: catalog
+"""
+
+CUT_WF_EPILOG = """\
+Same events, stations, channels, window, processing and output as fetch-wf-events
+(see `fetch-wf-events -h`), but the data come from local files, so nothing is
+downloaded and no data-centre limits apply.
+
+input     Continuous files under `wfdir` (default <outdir>/waveforms) in NET/STA/
+          subdirectories, e.g. the day files written by fetch-wf
+          (NET.STA.LOC.CHA__start__end.mseed). Other names work too; their time
+          spans are read from the file headers. Files directly in `wfdir` (snippets,
+          processing.json) are ignored. The StationXML must exist locally.
+cutting   Events are handled in time order, so each file is read once and kept while
+          needed (up to 24 files in memory). A window that crosses a file boundary is
+          joined from both files. The window is padded by `edge_pad` as in
+          fetch-wf-events, so the padding must be covered by the data too.
+output    <outdir>/waveforms/<event_id>_<NET>.<STA>.<ext> and <outdir>/event_waveforms.csv,
+          identical in form to fetch-wf-events (the two can fill the same directory).
+          Existing snippets are skipped.
+
+required config keys: catalog, pre_pick, post_pick, freqmin, freqmax
+"""
+
+EPILOGS = {"cut-wf": CUT_WF_EPILOG, "filter-cat": FILTER_CAT_EPILOG, "fetch-wf-events": FETCH_WF_EVENTS_EPILOG, "calculate-cc": CALCULATE_CC_EPILOG,
            "report-cc": REPORT_CC_EPILOG, "create-dataset": CREATE_DATASET_EPILOG}
 
 
@@ -227,3 +283,23 @@ def report_cc(argv=None) -> int:
 
 def create_dataset(argv=None) -> int:
     return _command("create-dataset", argv)
+
+
+def fetch_cat(argv=None) -> int:
+    return _command("fetch-cat", argv)
+
+
+def report_sta(argv=None) -> int:
+    return _command("report-sta", argv)
+
+
+def report_cat(argv=None) -> int:
+    return _command("report-cat", argv)
+
+
+def filter_cat(argv=None) -> int:
+    return _command("filter-cat", argv)
+
+
+def cut_wf(argv=None) -> int:
+    return _command("cut-wf", argv)

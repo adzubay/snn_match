@@ -9,12 +9,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from obspy import read_events
-from obspy.clients.fdsn.header import URL_MAPPINGS
 from obspy.geodetics import gps2dist_azimuth
 
 from .config import ConfigError
 from .preprocess import check_settings, process_snippet, settings, write_settings
-from .utils import get_client, is_earthscope
+from .utils import base_url, get_client, is_earthscope
 from .waveforms import _match, _write_trace, file_ext, load_inventory
 
 log = logging.getLogger(__name__)
@@ -141,7 +140,19 @@ class _RateLimiter:
             self._pause_until = max(self._pause_until, time.monotonic() + seconds)
 
 
-def _bulk(client, bulk, limiter, retries: int = 4):
+# Server replies that mean "busy, come back later" rather than a bad request: all threads
+# back off together. SCEDC answers 500 "STP clients exceeded" when its connection pool,
+# shared by all users, is full.
+BUSY_MESSAGES = ("stp clients exceeded", "too many requests", "service unavailable")
+SCEDC_MAX_JOBS = 2
+
+
+def _is_busy(exc) -> bool:
+    text = str(exc).lower()
+    return any(m in text for m in BUSY_MESSAGES)
+
+
+def _bulk(client, bulk, limiter, retries: int = 6):
     from obspy.clients.fdsn.header import (FDSNBadRequestException, FDSNNoDataException,
                                            FDSNTooManyRequestsException,
                                            FDSNUnauthorizedException)
@@ -157,15 +168,16 @@ def _bulk(client, bulk, limiter, retries: int = 4):
         except FDSNUnauthorizedException as exc:
             raise RuntimeError("the data centre rejected the EarthScope token (401); run "
                                "`es login` again, or set earthscope_auth: false") from exc
-        except FDSNTooManyRequestsException:
-            if attempt == retries:
-                raise
-            wait = 30 * attempt
-            log.warning("Data centre says too many requests (429); all threads pausing %ds", wait)
-            limiter.pause(wait)
         except Exception as exc:
             if attempt == retries:
                 raise
+            if isinstance(exc, FDSNTooManyRequestsException) or _is_busy(exc):
+                wait = min(30 * attempt, 120)
+                reason = str(exc).strip().splitlines()[0][:80] if str(exc).strip() else "429"
+                log.warning("Data centre busy (%s); all threads pausing %ds (attempt %d/%d)",
+                            reason, wait, attempt, retries)
+                limiter.pause(wait)
+                continue
             wait = 5 * attempt
             log.warning("Request failed (%s); retrying in %ds", exc, wait)
             time.sleep(wait)
@@ -255,15 +267,23 @@ def _batches(tasks):
 
 def _jobs(cfg) -> int:
     jobs = cfg.jobs or 4
-    base_url = URL_MAPPINGS.get(cfg.client.upper(), cfg.client)
-    if is_earthscope(base_url) and jobs > EARTHSCOPE_MAX_JOBS:
+    url = base_url(cfg.client)
+    if is_earthscope(url) and jobs > EARTHSCOPE_MAX_JOBS:
         log.warning("jobs %d exceeds EarthScope's limit of %d concurrent connections; using %d",
                     jobs, EARTHSCOPE_MAX_JOBS, EARTHSCOPE_MAX_JOBS)
         jobs = EARTHSCOPE_MAX_JOBS
+    if "scedc" in url.lower() and jobs > SCEDC_MAX_JOBS:
+        log.info("SCEDC: using %d parallel requests (its connection pool is shared by all users)",
+                 SCEDC_MAX_JOBS)
+        jobs = SCEDC_MAX_JOBS
     return jobs
 
 
-def fetch_event_waveforms(cfg) -> int:
+def setup_snippets(cfg, get_inventory):
+    """Shared by fetch-wf-events and cut-wf: settings check, catalog, plan.
+
+    Returns (proc, wfdir, tasks, todo, present); ``get_inventory()`` supplies the stations.
+    """
     cfg.require("catalog", "pre_pick", "post_pick", "freqmin", "freqmax")
     proc = settings(cfg)
     wfdir = Path(cfg.outdir) / "waveforms"
@@ -271,8 +291,7 @@ def fetch_event_waveforms(cfg) -> int:
     cat = load_quakeml(cfg.catalog)
     log.info("Read %d events from %s", len(cat), cfg.catalog)
 
-    client = get_client(cfg)
-    inv = load_inventory(cfg, client)
+    inv = get_inventory()
     tasks, counts, n_sta = _plan(cfg, cat, inv, proc["edge_pad"])
     log.info("%d event-station snippets planned (%d stations); skipped: %d events without an "
              "origin, %d outside starttime/endtime, %d events without P picks, %d pairs without "
@@ -290,6 +309,24 @@ def fetch_event_waveforms(cfg) -> int:
     log.info("Processing: demean, detrend, taper over %.1f s padding, %g-%g Hz bandpass, %g Hz, "
              "window P-%g s to P+%g s (%d samples)", proc["edge_pad"], proc["freqmin"],
              proc["freqmax"], proc["sr"], proc["pre_pick"], proc["post_pick"], proc["npts"])
+    return proc, wfdir, tasks, todo, present
+
+
+def write_index(cfg, tasks) -> None:
+    """<outdir>/event_waveforms.csv listing every planned snippet that exists on disk."""
+    index = Path(cfg.outdir) / "event_waveforms.csv"
+    rows = [t["row"] for t in tasks if t["path"].exists()]
+    if rows:
+        with open(index, "w", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        log.info("Wrote %s (%d snippets)", index, len(rows))
+
+
+def fetch_event_waveforms(cfg) -> int:
+    client = get_client(cfg)
+    proc, wfdir, tasks, todo, present = setup_snippets(cfg, lambda: load_inventory(cfg, client))
     jobs = _jobs(cfg)
     limiter = _RateLimiter(MIN_REQUEST_INTERVAL)
     local = threading.local()
@@ -347,14 +384,7 @@ def fetch_event_waveforms(cfg) -> int:
                 log.info("%d/%d requests done (%d snippets written, %.0f s)",
                          i, len(futures), totals["written"], time.monotonic() - t0)
 
-    index = Path(cfg.outdir) / "event_waveforms.csv"
-    rows = [t["row"] for t in tasks if t["path"].exists()]
-    if rows:
-        with open(index, "w", newline="") as fh:
-            writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
-            writer.writeheader()
-            writer.writerows(rows)
-        log.info("Wrote %s (%d snippets)", index, len(rows))
+    write_index(cfg, tasks)
 
     log.info("Done: %d written, %d already present, %d with no data, %d missing a component, "
              "%d rejected in processing (gaps, short data; -v for reasons), %d in failed "

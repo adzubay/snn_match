@@ -113,8 +113,13 @@ class Config:
     chan: List[str] = field(default_factory=lambda: ["*"])
     loc: List[str] = field(default_factory=lambda: ["*"])
     level: str = "channel"
+    minmag: Optional[float] = None
+    maxmag: Optional[float] = None
+    include_picks: bool = False       # fetch-cat: request picks/arrivals (includearrivals)
+    cat_chunk: float = 30.0           # fetch-cat: days per event request (halved on timeout)
     outdir: str = "."
     format: str = "MSEED"
+    wfdir: Optional[str] = None       # continuous waveforms read by cut-wf (default <outdir>/waveforms)
     chunk: int = 86400  # seconds per waveform request window
     earthscope_auth: str = "auto"  # send EarthScope bearer token: auto, true or false
     # --- fetch-wf-events ---------------------------------------------------
@@ -183,7 +188,7 @@ class Config:
             v = getattr(self, name)
             if v is not None and not lo <= v <= hi:
                 raise ConfigError(f"'{name}' must be between {lo} and {hi}")
-        for lo_name, hi_name in (("minlat", "maxlat"), ("minlon", "maxlon")):
+        for lo_name, hi_name in (("minlat", "maxlat"), ("minlon", "maxlon"), ("minmag", "maxmag")):
             lo_v, hi_v = getattr(self, lo_name), getattr(self, hi_name)
             if lo_v is not None and hi_v is not None and lo_v > hi_v:
                 raise ConfigError(f"'{lo_name}' must not exceed '{hi_name}'")
@@ -191,6 +196,8 @@ class Config:
             raise ConfigError("'starttime' must be before 'endtime'")
         if self.level not in LEVELS:
             raise ConfigError(f"'level' must be one of {', '.join(LEVELS)}")
+        if self.cat_chunk <= 0:
+            raise ConfigError("'cat_chunk' must be a positive number of days")
         if self.chunk <= 0:
             raise ConfigError("'chunk' must be a positive number of seconds")
         if self.earthscope_auth not in ("auto", "true", "false"):
@@ -246,6 +253,10 @@ def load_config(path) -> Config:
     auth = (_str(raw.get("earthscope_auth"), "earthscope_auth") or "auto").lower()
     jobs = _float(raw.get("jobs"), "jobs")
     max_shift = _float(raw.get("cc_max_shift"), "cc_max_shift")
+    picks = (_str(raw.get("include_picks"), "include_picks") or "false").lower()
+    picks = _BOOLISH.get(picks, picks)
+    if picks not in ("true", "false"):
+        raise ConfigError("'include_picks' must be true or false")
     indiv = (_str(raw.get("cc_individual_shifts"), "cc_individual_shifts") or "false").lower()
     indiv = _BOOLISH.get(indiv, indiv)
     if indiv not in ("true", "false"):
@@ -274,8 +285,13 @@ def load_config(path) -> Config:
         chan=_codes(raw.get("chan"), "chan"),
         loc=_codes(raw.get("loc"), "loc"),
         level=(_str(raw.get("level"), "level") or "channel").lower(),
+        minmag=_float(raw.get("minmag"), "minmag"),
+        maxmag=_float(raw.get("maxmag"), "maxmag"),
+        include_picks=picks == "true",
+        cat_chunk=num("cat_chunk", 30.0),
         outdir=_str(raw.get("outdir"), "outdir") or ".",
         format=(_str(raw.get("format"), "format") or "MSEED").upper(),
+        wfdir=_str(raw.get("wfdir"), "wfdir"),
         chunk=int(chunk) if chunk is not None else 86400,
         earthscope_auth=_BOOLISH.get(auth, auth),
         catalog=_str(raw.get("catalog"), "catalog"),

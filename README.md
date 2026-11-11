@@ -25,9 +25,28 @@ and `snn-match fetch-sta config.yml` are the same.
 ```bash
 fetch-sta      config.yml   # station metadata -> StationXML (`staxml`, default <outdir>/stations.xml)
 fetch-sta-rand config.yml   # same, but only N random stations (prompts for N)
+fetch-cat      config.yml   # event catalog -> <outdir>/catalog.xml (QuakeML) + catalog.csv
+filter-cat     config.yml   # keep only picks from StationXML stations -> catalog_filt.xml
 fetch-wf       config.yml   # waveforms -> <outdir>/waveforms/NET/STA/NET.STA.LOC.CHA__start__end.mseed
 fetch-wf-events config.yml  # 3-component P snippets per event/station -> <outdir>/waveforms/<event>_<NET>.<STA>.mseed
+cut-wf         config.yml   # same snippets, cut from local continuous files (e.g. fetch-wf day files)
 ```
+
+## Reports
+
+```bash
+report-sta     config.yml   # station map + station_codes.txt -> <outdir>/reports/
+report-cat     config.yml   # event map + magnitude vs. time -> <outdir>/reports/catalog_report.png
+                            # + S-P times per station -> sp_times.png / sp_times.csv
+```
+
+`fetch-cat` uses the lat/lon box, `starttime`/`endtime` and `minmag`/`maxmag`. With `include_picks: true`
+it requests picks (`includearrivals`), which `fetch-wf-events` needs. The request is sent in chunks of
+`cat_chunk` days (default 30), and any chunk that times out is split in half and retried. SCEDC supports this, but the
+USGS event service does not return picks. `report-cat` reads `catalog` (QuakeML or CSV; default
+<outdir>/catalog.csv, else catalog.xml). For a QuakeML catalog with picks it also computes S-P (earliest S
+minus earliest P pick) for each event at each station. It plots them per station and against hypocentral
+distance, with a Vp/Vs 1.73 reference line and a fitted line, so bad picks stand out.
 
 ## Cross-correlation
 

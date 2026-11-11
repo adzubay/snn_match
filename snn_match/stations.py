@@ -14,6 +14,28 @@ def staxml_path(cfg) -> Path:
     return Path(cfg.staxml) if cfg.staxml else Path(cfg.outdir) / "stations.xml"
 
 
+def station_positions(inv) -> dict:
+    """{(net, sta): (lat, lon)} for every station in an inventory."""
+    out = {}
+    for net in inv:
+        for sta in net:
+            if sta.latitude is not None and sta.longitude is not None:
+                out.setdefault((net.code, sta.code), (sta.latitude, sta.longitude))
+    return out
+
+
+def channel_codes(inv) -> list:
+    """Sorted unique NET.STA.LOC.CHA codes (NET.STA if the inventory has no channels)."""
+    codes = set()
+    for net in inv:
+        for sta in net:
+            if not sta.channels:
+                codes.add(f"{net.code}.{sta.code}")
+            for cha in sta:
+                codes.add(f"{net.code}.{sta.code}.{cha.location_code}.{cha.code}")
+    return sorted(codes)
+
+
 def _query(client, cfg, **overrides):
     """get_stations() with the config's selectors, box and times; None if nothing matched."""
     from obspy.clients.fdsn.header import FDSNNoDataException

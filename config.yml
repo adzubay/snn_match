@@ -14,6 +14,12 @@ maxlon: -115.0
 starttime: "2024-01-01T00:00:00"
 endtime: "2024-01-02T00:00:00"
 
+# Event catalog (fetch-cat)
+minmag: 2.0
+# maxmag: 9.0
+include_picks: true       # request picks (needed by fetch-wf-events); not every data centre supports it
+cat_chunk: 30             # days per event request; a request that times out is split in half
+
 # Channel selection: wildcards (* ?) and comma-separated lists allowed
 net: "CI"
 sta: "*"
@@ -30,13 +36,14 @@ format: "MSEED"           # waveform output format
 chunk: 86400              # seconds per waveform request
 
 # Event snippets (fetch-wf-events), processed in memory before writing
-catalog: "output/catalog.xml"   # must be QuakeML with P picks (snippets are cut around them)
+catalog: "output/catalog.xml"   # QuakeML with P picks (fetch-cat writes it); report-cat also reads CSV
 pre_pick: 5               # seconds before the P arrival
 post_pick: 25             # seconds after the P arrival
 freqmin: 2.0              # bandpass (Hz)
 freqmax: 10.0
 sr: 100                   # output sample rate (Hz); resampled if the data differ
 # edge_pad: 2             # s fetched beyond each end for the taper/filter (default 3/freqmin, >= 2)
+# wfdir: "output/waveforms"   # cut-wf: local continuous files in NET/STA/ (default <outdir>/waveforms)
 # dist_cut: 100           # max event-station distance (km); default no limit
 # jobs: 4                 # parallel requests (capped at 5 for EarthScope)
 

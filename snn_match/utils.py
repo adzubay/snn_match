@@ -100,6 +100,18 @@ def _earthscope_auth(mode: str):
     return None
 
 
+# obspy < 1.5 (needed by eqcorrscan 0.5.2) still maps IRIS to the old http://service.iris.edu
+# host, so the EarthScope token would never be sent; pin the current EarthScope URL instead.
+_URL_OVERRIDES = {"IRIS": "https://service.earthscope.org",
+                  "EARTHSCOPE": "https://service.earthscope.org"}
+
+
+def base_url(client: str) -> str:
+    """Base URL for a data-centre name (IRIS, SCEDC, ...) or a URL given as is."""
+    key = client.upper()
+    return _URL_OVERRIDES.get(key) or URL_MAPPINGS.get(key, client)
+
+
 def get_client(cfg) -> Client:
     """Create an FDSN client from a data-centre name (e.g. IRIS) or a base URL.
 
@@ -109,12 +121,12 @@ def get_client(cfg) -> Client:
     never sends it.
     """
     log.info("Connecting to FDSN client: %s", cfg.client)
-    base_url = URL_MAPPINGS.get(cfg.client.upper(), cfg.client)
-    if cfg.earthscope_auth != "false" and is_earthscope(base_url):
+    url = base_url(cfg.client)
+    if cfg.earthscope_auth != "false" and is_earthscope(url):
         auth = _earthscope_auth(cfg.earthscope_auth)
         if auth is not None:
-            return AuthClient(base_url, timeout=120, auth=auth)
+            return AuthClient(url, timeout=120, auth=auth)
     elif cfg.earthscope_auth == "true":
         log.warning("earthscope_auth is true but %s is not an EarthScope https URL; "
                     "no token is sent", cfg.client)
-    return Client(base_url, timeout=120)
+    return Client(url, timeout=120)
