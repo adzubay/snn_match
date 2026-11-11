@@ -154,16 +154,21 @@ output    <outdir>/reports/
 CREATE_DATASET_EPILOG = """\
 input     <outdir>/cc/cc_values.csv (calculate-cc), <outdir>/event_waveforms.csv and
           the processed snippets.
-split     Events with at least one pair cc >= `pos_cc` (default 0.8) at any station
-          are candidates; `val_fraction` (default 0.2) of them, drawn with `seed`, are
-          held out. Every window of a held-out event is left out of training.
+split     Three groups of events; every window of an event is in its event's group.
+            test   every event at or after `test_after` (a time split), else
+                   `test_fraction` (default 0) of the events with a pair cc >= `pos_cc`
+                   (default 0.8), at random. Score it once, at the end.
+            dev    `val_fraction` (default 0.2) of the events with such a pair, drawn
+                   from those not in test. Use it to compare settings.
+            train  the rest.
+          Draws use `seed`. Events whose windows overlap in time stay together.
 train     At each station, every pair of training events with cc >= pos_cc gives two
           orderings (anchor, positive) and (positive, anchor). Each ordering gets up
           to `neg_per_pos` (default 10) negatives: training events at the same station
           whose cc with both the anchor and the positive is < `neg_cc` (default 0.5).
           Triplets are shuffled.
-val       Each held-out window with at least one cc >= pos_cc partner at its station
-          is a query. It is paired with all those partners (label 1; partners may be
+dev/test  Each dev (or test) window with at least one cc >= pos_cc partner at its
+          station is a query. It is paired with all those partners (label 1; partners may be
           training windows) and with up to neg_per_pos partners with cc < neg_cc
           (label 0). Encode both windows of a pair and compare their distance.
 storage   Each event-station window with correlations is stored once in X (also
@@ -172,18 +177,20 @@ storage   Each event-station window with correlations is stored once in X (also
 output    `dataset` (default <outdir>/dataset.h5), overwritten:
             X                  float32 [n_windows, npts, 3]  (Z, N/1, E/2), each window
                                divided by its peak |amplitude|
-            windows/           station, event_id, split (train|val), p_time (epoch
+            windows/           station, event_id, split (train|dev|test), p_time (epoch
                                s), scale (that peak), magnitude, ev_latitude,
                                ev_longitude, ev_depth_km, dist_km
             train/triplets     int32 [n, 3] anchor, positive, negative window indices
             train/cc_ap, cc_an cc of anchor-positive and anchor-negative
-            val/pairs          int32 [m, 2] query, reference window indices
-            val/cc, val/label  cc and 1 (cc >= pos_cc) / 0 (cc < neg_cc)
-            val/ref_is_val     whether the reference is also a held-out window
-            val/all_pairs,     each query vs. every other window at its station
-              val/all_cc       with its cc (for ranking metrics)
+            dev/, test/        per held-out group:
+              pairs            int32 [m, 2] query, reference window indices
+              cc, label        cc and 1 (cc >= pos_cc) / 0 (cc < neg_cc)
+              ref_split        the reference's group (train, dev or test)
+              all_pairs,       each query vs. every other window at its station
+                all_cc         with its cc (for ranking metrics)
           attrs: sr, pre_pick, post_pick, pos_cc, neg_cc, neg_per_pos, val_fraction,
-          seed, val_events and the processing and cc settings (JSON).
+          test_fraction, test_after, seed, dev_events, test_events and the processing
+          and cc settings (JSON).
 """
 
 FILTER_CAT_EPILOG = """\

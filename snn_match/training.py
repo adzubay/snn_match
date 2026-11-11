@@ -5,7 +5,7 @@ The model itself lives in the notebook. Everything here works on one station's p
 """
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import h5py
 import numpy as np
@@ -26,31 +26,48 @@ class StationData:
     station: str
     X: np.ndarray                 # [n, npts, 3] float32, peak-normalised (Z, N/1, E/2)
     event_id: np.ndarray
-    split: np.ndarray             # "train" | "val" per window
+    split: np.ndarray             # "train" | "dev" | "test" per window
     magnitude: np.ndarray
     p_time: np.ndarray            # epoch seconds
     triplets: np.ndarray          # [m, 3] anchor, positive, negative
     cc_ap: np.ndarray
     cc_an: np.ndarray
-    query_pairs: np.ndarray       # [k, 2] held-out query, reference (every reference at the station)
+    query_pairs: np.ndarray       # [k, 2] query, reference (every reference at the station)
     query_cc: np.ndarray          # [k] their cc
     attrs: dict = field(default_factory=dict)
+    eval_split: str = "dev"       # which held-out events query_pairs belong to
+    held_out: dict = field(default_factory=dict)  # "dev" / "test" -> (pairs, cc)
+
+    def for_split(self, name: str) -> "StationData":
+        """The same data (arrays shared, not copied) with the queries of ``name`` ("dev" or
+        "test")."""
+        if name not in self.held_out:
+            raise ValueError(f"no {name!r} queries in this dataset (have: "
+                             f"{', '.join(self.held_out) or 'none'})")
+        pairs, cc = self.held_out[name]
+        return replace(self, query_pairs=pairs, query_cc=cc, eval_split=name)
 
     @property
     def queries(self) -> np.ndarray:
         return np.unique(self.query_pairs[:, 0])
 
     def summary(self) -> str:
-        n_val = int((self.split == "val").sum())
-        return (f"{self.station}: {len(self.X)} windows ({len(self.X) - n_val} train, {n_val} "
-                f"held out), {len(self.triplets)} triplets from "
-                f"{len(np.unique(self.triplets[:, :2]))} anchor/positive windows, "
-                f"{len(self.queries)} validation queries; window {self.X.shape[1]} samples x 3 at "
+        n = Counter(self.split)
+        q = {s: len(np.unique(p[:, 0])) for s, (p, _) in self.held_out.items()}
+        return (f"{self.station}: {len(self.X)} windows ({n['train']} train, {n['dev']} dev, "
+                f"{n['test']} test), {len(self.triplets)} triplets from "
+                f"{len(np.unique(self.triplets[:, :2]))} anchor/positive windows; queries: "
+                + ", ".join(f"{q[s]} {s}" for s in q)
+                + f"; window {self.X.shape[1]} samples x 3 at "
                 f"{self.attrs.get('sr', float('nan')):g} Hz")
 
 
 def load_station(path, netsta) -> StationData:
-    """Load the windows of ``netsta`` and re-index its triplets and validation pairs."""
+    """Load the windows of ``netsta`` and re-index its triplets and dev/test query pairs.
+
+    ``query_pairs`` hold the dev queries; ``data.for_split("test")`` gives the test ones.
+    Datasets from before the dev/test split (group ``val``) load with ``val`` as dev.
+    """
     with h5py.File(path, "r") as f:
         stations = f["windows/station"].asstr()[:]
         if netsta not in set(stations):
@@ -64,35 +81,49 @@ def load_station(path, netsta) -> StationData:
         sel = stations[tri[:, 0]] == netsta
         tri = tri[sel]
         assert (stations[tri] == netsta).all(), "a triplet mixes stations"
-        ap = f["val/all_pairs"][:] if "val/all_pairs" in f else np.zeros((0, 2), int)
-        acc = f["val/all_cc"][:] if "val/all_cc" in f else np.zeros(0, np.float32)
-        if not len(ap) and "val/pairs" in f:
-            raise ValueError(f"{path} has no val/all_pairs; rebuild it with the current "
-                             "create-dataset")
-        qsel = stations[ap[:, 0]] == netsta if len(ap) else np.zeros(0, bool)
+        held = {}
+        for name, group in (("dev", "dev"), ("test", "test"), ("dev", "val")):
+            if name in held or group not in f:
+                continue
+            if "all_pairs" not in f[group]:
+                raise ValueError(f"{path} has no {group}/all_pairs; rebuild it with the current "
+                                 "create-dataset")
+            ap, acc = f[f"{group}/all_pairs"][:], f[f"{group}/all_cc"][:]
+            qsel = stations[ap[:, 0]] == netsta if len(ap) else np.zeros(0, bool)
+            held[name] = (new[ap[qsel]].astype(np.int32).reshape(-1, 2), acc[qsel])
+        held.setdefault("dev", (np.zeros((0, 2), np.int32), np.zeros(0, np.float32)))
+        split = f["windows/split"].asstr()[:][keep]
+        split = np.where(split == "val", "dev", split)  # older files
 
         return StationData(
             station=netsta,
             X=f["X"][np.sort(keep)].astype(np.float32),
             event_id=f["windows/event_id"].asstr()[:][keep],
-            split=f["windows/split"].asstr()[:][keep],
+            split=split,
             magnitude=f["windows/magnitude"][:][keep],
             p_time=f["windows/p_time"][:][keep],
             triplets=new[tri].astype(np.int32),
             cc_ap=f["train/cc_ap"][:][sel],
             cc_an=f["train/cc_an"][:][sel],
-            query_pairs=new[ap[qsel]].astype(np.int32),
-            query_cc=acc[qsel],
+            query_pairs=held["dev"][0],
+            query_cc=held["dev"][1],
             attrs={k: (v.item() if hasattr(v, "item") else v) for k, v in f.attrs.items()},
+            held_out=held,
         )
 
 
 def check_no_leakage(data: StationData) -> None:
-    """Held-out windows must not appear in any training triplet."""
+    """Held-out (dev/test) windows must not appear in any training triplet, and each split's
+    queries must be windows of that split."""
     used = np.unique(data.triplets)
     bad = used[data.split[used] != "train"]
     assert not len(bad), f"{len(bad)} held-out windows appear in training triplets"
-    assert (data.split[data.queries] == "val").all(), "a validation query is a training window"
+    for name, (pairs, _) in data.held_out.items():
+        q = np.unique(pairs[:, 0])
+        assert (data.split[q] == name).all(), f"a {name} query is not a {name} window"
+    ev = {s: set(data.event_id[data.split == s]) for s in ("train", "dev", "test")}
+    assert not (ev["train"] & ev["dev"]) and not (ev["train"] & ev["test"]) \
+        and not (ev["dev"] & ev["test"]), "an event is in more than one split"
 
 
 def split_monitor(data: StationData, fraction: float, seed: int = 0):
@@ -285,8 +316,21 @@ def plot_history(history, title=""):
     plt.show()
 
 
-def plot_distance_vs_cc(results: dict, data: StationData, pool="train"):
-    """Squared distance vs. cc for every query-reference pair, one panel per method."""
+def _pooled_auc(d_hi, d_lo):
+    """P(d_hi < d_lo) over all (hi, lo) pairs, in O(n log n) instead of an n_hi x n_lo matrix."""
+    if not len(d_hi) or not len(d_lo):
+        return np.nan
+    lo_sorted = np.sort(d_lo)
+    n_greater = len(lo_sorted) - np.searchsorted(lo_sorted, d_hi, side="right")
+    return n_greater.sum() / (len(d_hi) * len(d_lo))
+
+
+def plot_distance_vs_cc(results: dict, data: StationData, pool="train", max_points=50_000,
+                        seed=0):
+    """Squared distance vs. cc for every query-reference pair, one panel per method.
+
+    The AUC uses every pair; only the drawing is thinned to ``max_points`` low-cc pairs
+    (high-cc pairs are always drawn). ``max_points=None`` draws everything."""
     import matplotlib.pyplot as plt
 
     sel = np.ones(len(data.query_pairs), bool)
@@ -295,16 +339,22 @@ def plot_distance_vs_cc(results: dict, data: StationData, pool="train"):
     q, r = data.query_pairs[sel, 0], data.query_pairs[sel, 1]
     cc = data.query_cc[sel]
     pos = data.attrs.get("pos_cc", 0.8)
+    hi = cc >= pos
+    lo = cc < data.attrs.get("neg_cc", 0.5)
+    bg = np.flatnonzero(~hi)
+    if max_points is not None and len(bg) > max_points:
+        bg = np.random.default_rng(seed).choice(bg, max_points, replace=False)
+    n_bg = int((~hi).sum())
+    bg_label = f"cc < {pos:g}" + (f" ({len(bg):,} of {n_bg:,} shown)" if len(bg) < n_bg else "")
     fig, axes = plt.subplots(1, len(results), figsize=(5.5 * len(results), 4.2), squeeze=False)
     for ax, (name, emb) in zip(axes[0], results.items()):
-        d = np.sum((emb[r] - emb[q]) ** 2, axis=1)
-        hi = cc >= pos
-        ax.scatter(cc[~hi], d[~hi], s=4, alpha=0.3, color="0.5", edgecolors="none",
-                   label=f"cc < {pos:g}")
+        diff = emb[r] - emb[q]
+        d = np.einsum("ij,ij->i", diff, diff)
+        ax.scatter(cc[bg], d[bg], s=4, alpha=0.3, color="0.5", edgecolors="none",
+                   rasterized=True, label=bg_label)
         ax.scatter(cc[hi], d[hi], s=18, color="#d1495b", edgecolors="k", linewidths=0.3,
-                   label=f"cc >= {pos:g}")
-        lo = cc < data.attrs.get("neg_cc", 0.5)
-        auc = np.mean(d[hi][:, None] < d[lo][None, :]) if hi.any() and lo.any() else np.nan
+                   rasterized=True, label=f"cc >= {pos:g}")
+        auc = _pooled_auc(d[hi], d[lo])
         ax.set(xlabel="cross-correlation with the query", ylabel="squared distance",
                title=f"{name} (pooled AUC {auc:.2f})")
         ax.grid(True, linestyle=":")

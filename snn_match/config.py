@@ -142,7 +142,9 @@ class Config:
     pos_cc: float = 0.8               # anchor-positive pairs: cc >= pos_cc
     neg_cc: float = 0.5               # negatives: cc < neg_cc with both anchor and positive
     neg_per_pos: int = 10             # negatives drawn per (anchor, positive) ordering
-    val_fraction: float = 0.2         # fraction of events (with a positive pair) held out
+    val_fraction: float = 0.2         # dev: fraction of events (with a positive pair) held out
+    test_fraction: float = 0.0        # test: fraction of events with a positive pair, at random
+    test_after: Optional[UTCDateTime] = None  # test: every event at/after this time (overrides test_fraction)
     seed: Optional[int] = None        # random seed for the split and negatives (default random)
 
     # -- helpers used by the fetchers ---------------------------------------
@@ -224,6 +226,9 @@ class Config:
             raise ConfigError("'neg_per_pos' must be at least 1")
         if not 0 <= self.val_fraction < 1:
             raise ConfigError("'val_fraction' must be in [0, 1)")
+        if not 0 <= self.test_fraction < 1 or self.val_fraction + self.test_fraction >= 1:
+            raise ConfigError("'test_fraction' must be in [0, 1) and val_fraction + "
+                              "test_fraction below 1")
         if self.jobs is not None and self.jobs < 1:
             raise ConfigError("'jobs' must be a whole number of at least 1")
 
@@ -312,6 +317,8 @@ def load_config(path) -> Config:
         neg_cc=num("neg_cc", 0.5),
         neg_per_pos=ints["neg_per_pos"] if ints["neg_per_pos"] is not None else 10,
         val_fraction=num("val_fraction", 0.2),
+        test_fraction=num("test_fraction", 0.0),
+        test_after=_time(raw.get("test_after"), "test_after"),
         seed=ints["seed"],
     )
     cfg.validate()

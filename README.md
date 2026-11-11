@@ -78,9 +78,11 @@ distribution (overall, per station, and against hypocentre separation) and overl
 `create-dataset` builds a siamese-network dataset. At each station, training triplets combine an
 anchor, a positive (cc >= `pos_cc`) and a negative (cc < `neg_cc` with both of them). Both orderings
 of each positive pair are used, each with up to `neg_per_pos` negatives. Every window is stored once
-in `X`, and triplets are only indices into it. A `val_fraction` of events is held out entirely. Their
-windows form validation pairs with high-cc (label 1) and low-cc (label 0) partners, which can be
-training windows, so you can compare embedding distances for unseen events. See `create-dataset -h`
+in `X`, and triplets are only indices into it. Events are held out entirely in two groups. **dev**
+(`val_fraction`) is for comparing settings. **test** is every event from `test_after` on (a time split),
+or a random `test_fraction`, and is scored once at the end. Their windows form query pairs with high-cc
+(label 1) and low-cc (label 0) partners, which can be training windows, so you can compare embedding
+distances for unseen events. See `create-dataset -h`
 for the HDF5 layout.
 
 ```python
@@ -89,5 +91,5 @@ with h5py.File("output/dataset.h5") as f:
     X = f["X"]                          # [n_windows, npts, 3], peak-normalised
     a, p, n = f["train/triplets"][0]    # window indices
     anchor, positive, negative = X[a], X[p], X[n]
-    q, r = f["val/pairs"][0]; same = f["val/label"][0]  # held-out query vs reference
+    q, r = f["dev/pairs"][0]; same = f["dev/label"][0]  # held-out dev query vs reference
 ```
