@@ -37,6 +37,7 @@ class StationData:
     attrs: dict = field(default_factory=dict)
     eval_split: str = "dev"       # which held-out events query_pairs belong to
     held_out: dict = field(default_factory=dict)  # "dev" / "test" -> (pairs, cc)
+    path: str = ""                # the dataset file
 
     def for_split(self, name: str) -> "StationData":
         """The same data (arrays shared, not copied) with the queries of ``name`` ("dev" or
@@ -109,6 +110,7 @@ def load_station(path, netsta) -> StationData:
             query_cc=held["dev"][1],
             attrs={k: (v.item() if hasattr(v, "item") else v) for k, v in f.attrs.items()},
             held_out=held,
+            path=str(path),
         )
 
 
@@ -325,41 +327,155 @@ def _pooled_auc(d_hi, d_lo):
     return n_greater.sum() / (len(d_hi) * len(d_lo))
 
 
-def plot_distance_vs_cc(results: dict, data: StationData, pool="train", max_points=50_000,
+def all_station_pairs(data: StationData, cc_values=None):
+    """(i, j, cc) for every pair of this station's windows in calculate-cc's cc_values.csv.
+
+    ``cc_values`` defaults to <dataset folder>/cc/cc_values.csv (the dataset's outdir). Pairs whose
+    windows overlap in time are left out, as in create-dataset.
+    """
+    import csv
+    from pathlib import Path
+
+    path = Path(cc_values) if cc_values else Path(data.path).parent / "cc" / "cc_values.csv"
+    if not path.is_file():
+        raise FileNotFoundError(f"{path} not found; pass cc_values= (calculate-cc output)")
+    index = {e: k for k, e in enumerate(data.event_id)}
+    ii, jj, cc = [], [], []
+    with open(path, newline="") as fh:
+        for r in csv.DictReader(fh):
+            if r["station"] != data.station:
+                continue
+            i, j = index.get(r["event_1"]), index.get(r["event_2"])
+            if i is not None and j is not None:
+                ii.append(i)
+                jj.append(j)
+                cc.append(float(r["cc"]))
+    ii, jj, cc = np.array(ii), np.array(jj), np.array(cc, dtype=np.float32)
+    span = data.attrs.get("pre_pick", 0.0) + data.attrs.get("post_pick", 0.0)
+    keep = np.abs(data.p_time[ii] - data.p_time[jj]) >= span
+    return ii[keep], jj[keep], cc[keep]
+
+
+def _pair_distances(emb, i, j):
+    """Squared distances for index pairs, via the Gram matrix (cheap for wide raw vectors)."""
+    e = np.asarray(emb, dtype=np.float32)
+    sq = np.einsum("ij,ij->i", e, e)
+    gram = e @ e.T
+    return np.maximum(sq[i] + sq[j] - 2 * gram[i, j], 0.0)
+
+
+# Palette (dataviz reference instance): one-hue blue ramp for density, categorical slots 2-3
+# for the high-cc marks drawn over it, neutral ink for the trend.
+_DENSITY_RAMP = ["#b7d3f6", "#86b6ef", "#5598e7", "#2a78d6", "#1c5cab", "#104281", "#0d366b"]
+_HELD_OUT = "#eb6834"   # orange
+_TRAINING = "#1baf7a"   # aqua
+_INK = "#52514e"
+
+
+def _cc_distance_trend(cc, d, width=0.05, min_count=20):
+    """Bin centres, median and 10th/90th percentile of d per cc bin (bins with >= min_count)."""
+    edges = np.arange(np.floor(cc.min() / width) * width, 1 + width, width)
+    idx = np.digitize(cc, edges) - 1
+    out = []
+    for k in range(len(edges) - 1):
+        dk = d[idx == k]
+        if len(dk) >= min_count:
+            out.append((edges[k] + width / 2, *np.percentile(dk, [50, 10, 90])))
+    return np.array(out).reshape(-1, 4)
+
+
+def plot_distance_vs_cc(results: dict, data: StationData, pool="train", style="density",
+                        points="queries", cc_values=None, bins=(100, 80), max_points=50_000,
                         seed=0):
-    """Squared distance vs. cc for every query-reference pair, one panel per method.
+    """Squared distance vs. cc, one panel per method.
 
-    The AUC uses every pair; only the drawing is thinned to ``max_points`` low-cc pairs
-    (high-cc pairs are always drawn). ``max_points=None`` draws everything."""
+    ``points="queries"`` (default): every query-reference pair of ``data``'s held-out split
+    (references limited by ``pool``). ``points="all"``: every pair of windows at the station
+    with a cc in calculate-cc's cc_values.csv (see ``all_station_pairs``), training pairs
+    included.
+
+    ``style="density"`` (default) draws every pair: a 2-D histogram with log-scaled counts, so
+    a bin holding a single pair is still visible (sparse mid-cc pairs are not hidden by the
+    dense low-cc cloud), the median distance per 0.05-cc bin with its 10-90% band, and each
+    high-cc pair (cc >= pos_cc) as a marker: orange if it involves a held-out window, aqua if
+    both windows were in training (the model was fit on those). ``style="scatter"`` draws
+    points instead, thinning the low-cc ones at random to ``max_points`` (``None`` = all);
+    random thinning under-represents sparse regions.
+
+    The pooled AUC in each title always uses every pair."""
     import matplotlib.pyplot as plt
+    from matplotlib.colors import LinearSegmentedColormap, LogNorm
 
-    sel = np.ones(len(data.query_pairs), bool)
-    if pool == "train":
-        sel = data.split[data.query_pairs[:, 1]] == "train"
-    q, r = data.query_pairs[sel, 0], data.query_pairs[sel, 1]
-    cc = data.query_cc[sel]
+    if points == "all":
+        q, r, cc = all_station_pairs(data, cc_values)
+        seen = (data.split[q] == "train") & (data.split[r] == "train")
+        xlabel = "cross-correlation"
+    elif points == "queries":
+        sel = np.ones(len(data.query_pairs), bool)
+        if pool == "train":
+            sel = data.split[data.query_pairs[:, 1]] == "train"
+        q, r = data.query_pairs[sel, 0], data.query_pairs[sel, 1]
+        cc = data.query_cc[sel]
+        seen = data.split[q] == "train"  # always False: queries are held-out windows
+        xlabel = "cross-correlation with the query"
+    else:
+        raise ValueError("points must be 'queries' or 'all'")
+    if style not in ("density", "scatter"):
+        raise ValueError("style must be 'density' or 'scatter'")
     pos = data.attrs.get("pos_cc", 0.8)
     hi = cc >= pos
     lo = cc < data.attrs.get("neg_cc", 0.5)
-    bg = np.flatnonzero(~hi)
-    if max_points is not None and len(bg) > max_points:
-        bg = np.random.default_rng(seed).choice(bg, max_points, replace=False)
-    n_bg = int((~hi).sum())
-    bg_label = f"cc < {pos:g}" + (f" ({len(bg):,} of {n_bg:,} shown)" if len(bg) < n_bg else "")
-    fig, axes = plt.subplots(1, len(results), figsize=(5.5 * len(results), 4.2), squeeze=False)
+    cmap = LinearSegmentedColormap.from_list("density", _DENSITY_RAMP)
+
+    fig, axes = plt.subplots(1, len(results), figsize=(5.8 * len(results), 4.4), squeeze=False)
     for ax, (name, emb) in zip(axes[0], results.items()):
-        diff = emb[r] - emb[q]
-        d = np.einsum("ij,ij->i", diff, diff)
-        ax.scatter(cc[bg], d[bg], s=4, alpha=0.3, color="0.5", edgecolors="none",
-                   rasterized=True, label=bg_label)
-        ax.scatter(cc[hi], d[hi], s=18, color="#d1495b", edgecolors="k", linewidths=0.3,
-                   rasterized=True, label=f"cc >= {pos:g}")
+        if points == "all":
+            d = _pair_distances(emb, q, r)
+        else:
+            diff = emb[r] - emb[q]
+            d = np.einsum("ij,ij->i", diff, diff)
+
+        if style == "density":
+            cc_edges = np.linspace(min(0.0, float(cc.min())), 1.0, bins[0] + 1)
+            d_edges = np.linspace(0.0, float(d.max()) * 1.02 or 1.0, bins[1] + 1)
+            *_, im = ax.hist2d(cc, d, bins=[cc_edges, d_edges], cmap=cmap, cmin=1,
+                               norm=LogNorm(vmin=1), rasterized=True)
+            fig.colorbar(im, ax=ax, label="pairs per bin", pad=0.02)
+            trend = _cc_distance_trend(cc, d)
+            if len(trend):
+                ax.fill_between(trend[:, 0], trend[:, 2], trend[:, 3], color=_INK, alpha=0.15,
+                                linewidth=0, label="10-90% of pairs")
+                ax.plot(trend[:, 0], trend[:, 1], color=_INK, lw=2, label="median distance")
+        else:
+            bg = np.flatnonzero(~hi)
+            if max_points is not None and len(bg) > max_points:
+                bg = np.random.default_rng(seed).choice(bg, max_points, replace=False)
+            n_bg = int((~hi).sum())
+            ax.scatter(cc[bg], d[bg], s=4, alpha=0.3, color="0.5", edgecolors="none",
+                       rasterized=True, label=f"cc < {pos:g}" + (
+                           f" ({len(bg):,} of {n_bg:,} shown)" if len(bg) < n_bg else ""))
+
+        for m, color, label in ((hi & seen, _TRAINING, f"cc >= {pos:g}, both training"),
+                                (hi & ~seen, _HELD_OUT, f"cc >= {pos:g}" + (
+                                    ", held-out window" if points == "all" else ""))):
+            if m.any():
+                ax.scatter(cc[m], d[m], s=40, color=color, edgecolors="white", linewidths=1.0,
+                           zorder=3, label=f"{label} ({int(m.sum()):,})")
         auc = _pooled_auc(d[hi], d[lo])
-        ax.set(xlabel="cross-correlation with the query", ylabel="squared distance",
-               title=f"{name} (pooled AUC {auc:.2f})")
-        ax.grid(True, linestyle=":")
-        ax.legend(fontsize=8)
-    fig.tight_layout()
+        ax.set(xlabel=xlabel, ylabel="squared distance",
+               title=f"{name}: {len(cc):,} pairs, pooled AUC {auc:.2f}")
+        ax.grid(True, linestyle=":", linewidth=0.5, color="0.8")
+        ax.set_axisbelow(True)
+    # One legend for all panels, below them, so it never covers data.
+    handles, labels = {}, []
+    for ax in axes[0]:
+        for h, lab in zip(*ax.get_legend_handles_labels()):
+            if lab not in handles:
+                handles[lab] = h
+                labels.append(lab)
+    fig.legend([handles[lab] for lab in labels], labels, loc="lower center",
+               ncol=len(labels), fontsize=8, frameon=False)
+    fig.tight_layout(rect=(0, 0.07, 1, 1))
     plt.show()
 
 
@@ -441,3 +557,89 @@ def show_query(emb, data: StationData, query: int, n=5, pool="train", label=""):
     hits = sum(r["cc_rank"] <= n for r in table[:n])
     print(f"{hits} of the {n} nearest are among the {n} highest-cc references")
     plot_neighbours(emb, data, query, n, pool)
+
+
+# ---------------------------------------------------------------------------
+# Saving and loading the encoder
+# ---------------------------------------------------------------------------
+def _meta_path(path):
+    from pathlib import Path
+
+    p = Path(path)
+    return p.with_name(p.name + ".json")
+
+
+def save_encoder(encoder, path, data: StationData, settings: dict = None, history=None) -> None:
+    """Save the encoder (.keras) plus <path>.json: station, dataset, input shape, settings, the
+    per-epoch training history (for load_history / plot_history) and the events it was trained
+    on (used by load_encoder to detect dev/test leakage)."""
+    import json
+    from pathlib import Path
+
+    from obspy import UTCDateTime
+
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    encoder.save(path)
+    train_events = sorted(set(data.event_id[np.unique(data.triplets)]))
+    meta = dict(station=data.station, dataset=str(data.path), created=str(UTCDateTime()),
+                input_shape=list(encoder.input_shape[1:]), emb_dim=int(encoder.output_shape[-1]),
+                settings=settings or {},
+                split={k: data.attrs.get(k) for k in ("seed", "pos_cc", "neg_cc", "val_fraction",
+                                                      "test_fraction", "test_after")},
+                history={k: [float(v) for v in vals] for k, vals in (history or {}).items()},
+                train_events=train_events)
+    _meta_path(path).write_text(json.dumps(meta, indent=1, default=str))
+
+
+def load_history(path):
+    """The training history saved with an encoder by save_encoder, or None if it has none
+    (encoders saved before histories were recorded)."""
+    import json
+
+    mp = _meta_path(path)
+    if not mp.is_file():
+        return None
+    return json.loads(mp.read_text()).get("history") or None
+
+
+def load_encoder(path, data: StationData, input_shape):
+    """Load a saved encoder and check it against this station and dataset.
+
+    Raises if its input shape differs from ``input_shape`` (window length or MAX_SHIFT_S
+    changed). Warns if it was trained for another station, or on events that are dev/test
+    events here: its scores on those events would then be inflated.
+    """
+    import json
+    import warnings
+
+    import tensorflow as tf
+
+    encoder = tf.keras.models.load_model(path, compile=False)
+    have = tuple(encoder.input_shape[1:])
+    if have != tuple(input_shape):
+        raise ValueError(f"{path} takes input {have} but this dataset/notebook needs "
+                         f"{tuple(input_shape)} (window length or MAX_SHIFT_S differ)")
+    meta = {}
+    mp = _meta_path(path)
+    if mp.is_file():
+        meta = json.loads(mp.read_text())
+        print(f"loaded {path}: trained {meta.get('created', '?')} for {meta.get('station')} on "
+              f"{meta.get('dataset')} ({len(meta.get('train_events', []))} training events)")
+        if meta.get("settings"):
+            print("  settings:", ", ".join(f"{k}={v}" for k, v in meta["settings"].items()))
+        if meta.get("station") != data.station:
+            warnings.warn(f"encoder was trained for {meta.get('station')}, not {data.station}")
+        trained = set(meta.get("train_events", []))
+        for name in ("dev", "test"):
+            held = set(data.event_id[data.split == name])
+            leak = trained & held
+            if leak:
+                warnings.warn(f"{len(leak)} of this dataset's {len(held)} {name} events were in "
+                              f"the encoder's training data; its {name} scores will be inflated "
+                              f"(it was trained on a different split)")
+        if not any(trained & set(data.event_id[data.split == s]) for s in ("dev", "test")):
+            print("  no dev/test event of this dataset was in its training data")
+    else:
+        warnings.warn(f"{mp} not found: cannot check which events this encoder was trained on")
+        print(f"loaded {path}")
+    return encoder
