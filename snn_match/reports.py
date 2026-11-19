@@ -396,30 +396,32 @@ def _separation_km(a, b) -> float:
     return math.hypot(horiz, float(a["ev_depth_km"]) - float(b["ev_depth_km"]))
 
 
-def _plot_distribution(pairs, events, png):
+def _plot_distribution(pairs, events, png, title):
+    """Histogram, per-station box plots (when there are several stations) and cc vs. separation."""
     cc = np.array([p["cc"] for p in pairs])
     by_sta = {}
     for p in pairs:
         by_sta.setdefault(p["station"], []).append(p["cc"])
+    multi = len(by_sta) > 1
 
-    fig, axes = plt.subplots(1, 3, figsize=(16, 4.5))
+    fig, axes = plt.subplots(1, 3 if multi else 2, figsize=(16 if multi else 11, 4.5))
     ax = axes[0]
     ax.hist(cc, bins=np.linspace(min(0.0, cc.min()), 1, 51), color="#3b6ea8")
     for q, ls in ((50, "-"), (90, "--"), (99, ":")):
         v = np.percentile(cc, q)
         ax.axvline(v, color="k", ls=ls, lw=1, label=f"{q}th pct: {v:.2f}")
-    ax.set(xlabel="cross-correlation", ylabel="event pairs",
-           title=f"All stations ({len(cc)} pairs)")
+    ax.set(xlabel="cross-correlation", ylabel="event pairs", title=f"{title} ({len(cc)} pairs)")
     ax.legend(fontsize=8)
 
-    ax = axes[1]
-    stations = sorted(by_sta, key=lambda s: np.median(by_sta[s]))
-    ax.boxplot([by_sta[s] for s in stations], vert=False, showfliers=False)
-    ax.set_yticks(range(1, len(stations) + 1),
-                  [f"{s} ({len(by_sta[s])})" for s in stations], fontsize=7)
-    ax.set(xlabel="cross-correlation", title="Per station (pairs)")
+    if multi:
+        ax = axes[1]
+        stations = sorted(by_sta, key=lambda s: np.median(by_sta[s]))
+        ax.boxplot([by_sta[s] for s in stations], vert=False, showfliers=False)
+        ax.set_yticks(range(1, len(stations) + 1),
+                      [f"{s} ({len(by_sta[s])})" for s in stations], fontsize=7)
+        ax.set(xlabel="cross-correlation", title="Per station (pairs within the station)")
 
-    ax = axes[2]
+    ax = axes[-1]
     sep = [_separation_km(events[p["event_1"]], events[p["event_2"]]) for p in pairs]
     ax.scatter(sep, cc, s=4, alpha=0.4, color="#3b6ea8", edgecolors="none")
     ax.set(xlabel="inter-event distance (km)", ylabel="cross-correlation",
@@ -478,7 +480,7 @@ def _plot_examples(chosen, rows, events, params, title, png):
 
 
 def _distinct(ranked, n):
-    """The first ``n`` pairs with an event pair not already chosen (at another station)."""
+    """The first ``n`` pairs with an event pair not already chosen."""
     out, seen = [], set()
     for p in ranked:
         key = (p["event_1"], p["event_2"])
@@ -488,6 +490,21 @@ def _distinct(ranked, n):
         if len(out) == n:
             break
     return out
+
+
+def _station_report(sta, pairs, rows, events, params, out, window):
+    """reports/cc/<NET.STA>/: distribution and highest/lowest example pairs of one station."""
+    d = out / "cc" / sta
+    d.mkdir(parents=True, exist_ok=True)
+    _plot_distribution(pairs, events, d / "cc_distribution.png", sta)
+    ranked = sorted(pairs, key=lambda p: p["cc"])
+    n = min(N_EXAMPLES, len(ranked) // 2 or 1)
+    for name, chosen, label in (("high", _distinct(ranked[::-1], n), "Highest"),
+                                ("low", _distinct(ranked, n), "Lowest")):
+        _plot_examples(chosen, rows, events, params,
+                       f"{sta}: {label.lower()} cross-correlation ({window})",
+                       d / f"cc_examples_{name}.png")
+    return d
 
 
 def report_cc(cfg) -> int:
@@ -500,25 +517,40 @@ def report_cc(cfg) -> int:
     if missing:
         log.warning("%d pairs refer to snippets no longer in the index; they are left out",
                     len(missing))
-        pairs = [p for p in pairs if p not in missing]
+        drop = {id(p) for p in missing}
+        pairs = [p for p in pairs if id(p) not in drop]
+    if not pairs:
+        raise ConfigError("no correlation pairs match the snippet index")
+
+    by_sta = {}
+    for p in pairs:
+        by_sta.setdefault(p["station"], []).append(p)
 
     out = _reports_dir(cfg)
     png = out / "cc_distribution.png"
-    _plot_distribution(pairs, events, png)
-    log.info("Wrote %s", png)
+    _plot_distribution(pairs, events, png, "All stations")
+    log.info("Wrote %s (overview of %d stations)", png, len(by_sta))
 
-    ranked = sorted(pairs, key=lambda p: p["cc"])
-    n = min(N_EXAMPLES, len(ranked) // 2 or 1)
     window = (f"{params['freqmin']:g}-{params['freqmax']:g} Hz, window P-{params['cc_pre']:g} s "
               f"to P+{params['cc_post']:g} s, shift up to ±{params['max_shift']:g} s")
-    for name, chosen, label in (("high", _distinct(ranked[::-1], n), "Highest"),
-                                ("low", _distinct(ranked, n), "Lowest")):
-        png = out / f"cc_examples_{name}.png"
-        _plot_examples(chosen, rows, events, params, f"{label} cross-correlation ({window})", png)
-        log.info("Wrote %s", png)
+    summary = out / "cc_stations.csv"
+    with open(summary, "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["station", "pairs", "events", "median_cc", "p90_cc", "max_cc",
+                    "pairs_ge_0.8", "pairs_ge_0.9"])
+        for k, (sta, sp) in enumerate(sorted(by_sta.items()), 1):
+            d = _station_report(sta, sp, rows, events, params, out, window)
+            cc = np.array([p["cc"] for p in sp])
+            n_ev = len({e for p in sp for e in (p["event_1"], p["event_2"])})
+            w.writerow([sta, len(cc), n_ev, f"{np.median(cc):.4f}",
+                        f"{np.percentile(cc, 90):.4f}", f"{cc.max():.4f}",
+                        int((cc >= 0.8).sum()), int((cc >= 0.9).sum())])
+            log.info("[%d/%d] %s: %d pairs of %d events, median cc %.3f, %d >= 0.8 -> %s/", k,
+                     len(by_sta), sta, len(cc), n_ev, np.median(cc), int((cc >= 0.8).sum()), d)
+    log.info("Wrote %s (one row per station)", summary)
 
     cc = np.array([p["cc"] for p in pairs])
-    log.info("cc over %d pairs: median %.3f, 90th pct %.3f, max %.3f; %d pairs >= 0.8, "
-             "%d >= 0.9", len(cc), np.median(cc), np.percentile(cc, 90), cc.max(),
-             int((cc >= 0.8).sum()), int((cc >= 0.9).sum()))
+    log.info("cc over %d pairs at %d stations: median %.3f, 90th pct %.3f, max %.3f; %d pairs "
+             ">= 0.8, %d >= 0.9", len(cc), len(by_sta), np.median(cc), np.percentile(cc, 90),
+             cc.max(), int((cc >= 0.8).sum()), int((cc >= 0.9).sum()))
     return 0

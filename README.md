@@ -71,13 +71,17 @@ of every snippet is written to `<outdir>/event_waveforms.csv`. Run `fetch-wf-eve
 
 `calculate-cc` bandpasses each snippet (`freqmin`/`freqmax`) and correlates every pair of events at a
 station with eqcorrscan's `cross_chan_correlation`. The value is the normalised correlation of Z, N/1 and
-E/2 at the best lag within ±`cc_max_shift` s, averaged over the channels. `report-cc` plots the
-distribution (overall, per station, and against hypocentre separation) and overlays the 4 highest- and
+E/2 at the best lag within ±`cc_max_shift` s, averaged over the channels. Events are only ever
+correlated with other events at the same station. `report-cc` writes an all-station overview
+(`reports/cc_distribution.png`, `reports/cc_stations.csv`) and a report per station in
+`reports/cc/<NET.STA>/`: the distribution, cc against hypocentre separation, and the 4 highest- and
 4 lowest-correlation event pairs. Run `calculate-cc -h` and `report-cc -h` for details.
 
 `create-dataset` builds a siamese-network dataset. At each station, training triplets combine an
 anchor, a positive (cc >= `pos_cc`) and a negative (cc < `neg_cc` with both of them). Both orderings
-of each positive pair are used, each with up to `neg_per_pos` negatives. Every window is stored once
+of each positive pair are used, each with up to `neg_per_pos` negatives. A dataset can hold many
+stations: every triplet and every dev/test pair stays within one station, and the split is per
+event, so an earthquake is held out at every station that recorded it. Every window is stored once
 in `X`, and triplets are only indices into it. Events are held out entirely in two groups. **dev**
 (`val_fraction`) is for comparing settings. **test** is every event from `test_after` on (a time split),
 or a random `test_fraction`, and is scored once at the end. Their windows form query pairs with high-cc

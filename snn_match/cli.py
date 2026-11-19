@@ -141,11 +141,16 @@ required: processed snippets (fetch-wf-events) and their index
 REPORT_CC_EPILOG = """\
 input     <outdir>/cc/ from calculate-cc and <outdir>/event_waveforms.csv.
 output    <outdir>/reports/
-            cc_distribution.png   histogram of all pair correlations (median, 90th
-                                  and 99th percentiles), per-station box plots, and
-                                  cc vs. hypocentre separation
-            cc_examples_high.png  the 4 highest-cc pairs (distinct event pairs)
-            cc_examples_low.png   the 4 lowest-cc pairs (distinct event pairs)
+            cc_distribution.png   overview: histogram of all pair correlations
+                                  (median, 90th and 99th percentiles), per-station
+                                  box plots, and cc vs. hypocentre separation
+            cc_stations.csv       one row per station: pairs, events, median,
+                                  90th percentile and max cc, pairs >= 0.8 / 0.9
+            cc/<NET.STA>/         one report per station (pairs are always within
+                                  one station):
+              cc_distribution.png   that station's histogram and cc vs. separation
+              cc_examples_high.png  its 4 highest-cc pairs (distinct event pairs)
+              cc_examples_low.png   its 4 lowest-cc pairs (distinct event pairs)
           Example pairs are re-processed with the settings in cc_params.json, cut to
           the correlation window, normalised, and overlaid (event 2 moved by its lag)
           on Z, N/1 and E/2.
@@ -162,11 +167,13 @@ split     Three groups of events; every window of an event is in its event's gro
                    from those not in test. Use it to compare settings.
             train  the rest.
           Draws use `seed`. Events whose windows overlap in time stay together.
+          The split is per event, so an earthquake is in the same group at every
+          station that recorded it.
 train     At each station, every pair of training events with cc >= pos_cc gives two
           orderings (anchor, positive) and (positive, anchor). Each ordering gets up
           to `neg_per_pos` (default 10) negatives: training events at the same station
           whose cc with both the anchor and the positive is < `neg_cc` (default 0.5).
-          Triplets are shuffled.
+          Triplets never mix stations (checked before writing). Triplets are shuffled.
 dev/test  Each dev (or test) window with at least one cc >= pos_cc partner at its
           station is a query. It is paired with all those partners (label 1; partners may be
           training windows) and with up to neg_per_pos partners with cc < neg_cc

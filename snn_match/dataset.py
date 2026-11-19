@@ -93,6 +93,10 @@ def _split_events(mats, cfg, rng, graph, ev_time):
     events that have a positive pair (cc >= pos_cc) anywhere, drawn at random. Dev:
     ``val_fraction`` of the events with a positive pair, drawn from those not in test. Events
     whose windows overlap (``graph``) always end up on the same side.
+
+    The split is per event, not per event-station window: an earthquake recorded at several
+    stations is in the same group at all of them, so a model trained on several stations never
+    sees a dev/test earthquake through another station's recording.
     """
     all_events = {e for events, _ in mats.values() for e in events}
     with_pos = set()
@@ -130,6 +134,40 @@ def _read_window(path, s):
     if any(tr.stats.npts != s["npts"] for tr in st):
         raise ValueError(f"{path}: expected {s['npts']} samples per component")
     return np.stack([tr.data.astype(np.float32) for tr in st], axis=1)
+
+
+def _check_single_station(win_sta, triplets, held) -> None:
+    """Every triplet and every dev/test pair must use windows of one station only."""
+    if len(triplets):
+        t = win_sta[triplets]
+        bad = int(np.sum((t[:, 0] != t[:, 1]) | (t[:, 0] != t[:, 2])))
+        if bad:
+            raise RuntimeError(f"{bad} triplets mix stations")
+    for name, h in held.items():
+        for key in ("pairs", "all_pairs"):
+            pr = np.asarray(h[key], dtype=np.int64).reshape(-1, 2)
+            if len(pr) and (win_sta[pr[:, 0]] != win_sta[pr[:, 1]]).any():
+                raise RuntimeError(f"{name}/{key} pairs a query with another station's window")
+
+
+def _log_per_station(win_sta, split, triplets, held) -> None:
+    """One log line per station: windows by split, triplets, dev and test queries."""
+    tri_sta = Counter(win_sta[triplets[:, 0]]) if len(triplets) else Counter()
+    queries = {name: Counter(win_sta[np.unique(np.asarray(h["pairs"], dtype=np.int64)
+                                               .reshape(-1, 2)[:, 0])])
+               for name, h in held.items()}
+    stations = sorted(set(win_sta))
+    log.info("Per station (triplets and dev/test queries never mix stations):")
+    for sta in stations:
+        m = win_sta == sta
+        n = Counter(split[m])
+        log.info("  %-12s %5d windows (%d train, %d dev, %d test), %6d triplets, %d dev / %d "
+                 "test queries", sta, int(m.sum()), n["train"], n["dev"], n["test"],
+                 tri_sta[sta], queries["dev"][sta], queries["test"][sta])
+    no_tri = [s for s in stations if not tri_sta[s]]
+    if no_tri:
+        log.warning("%d station(s) have no training triplets (no train pair with cc >= pos_cc "
+                    "and a negative): %s", len(no_tri), ", ".join(no_tri))
 
 
 def create_dataset(cfg) -> int:
@@ -224,6 +262,8 @@ def create_dataset(cfg) -> int:
 
     keys = sorted(windows, key=windows.get)
     split = [ev_split[ev] for _, ev in keys]
+    win_sta = np.array([k[0] for k in keys], dtype=object)
+    _check_single_station(win_sta, triplets, held)
     out = dataset_path(cfg)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(out.suffix + ".part")
@@ -268,8 +308,9 @@ def create_dataset(cfg) -> int:
             v["all_cc"] = np.asarray(h["all_cc"], dtype=np.float32)
 
         f.attrs["layout"] = ("X[i] = window i, (time, channel Z N/1 E/2), divided by its peak "
-                             "|amplitude| (windows/scale). train/triplets rows = (anchor, "
-                             "positive, negative) window indices (train events only). dev/ and "
+                             "|amplitude| (windows/scale); windows/station gives its NET.STA. "
+                             "train/triplets rows = (anchor, positive, negative) window indices "
+                             "(train events only, all three at one station). dev/ and "
                              "test/ (held-out events; tune on dev, report test once): pairs rows "
                              "= (query, reference); label 1 = cc >= pos_cc, 0 = cc < neg_cc; "
                              "all_pairs + all_cc: each query's cc with every other window at its "
@@ -284,6 +325,7 @@ def create_dataset(cfg) -> int:
         f.attrs["test_fraction"] = cfg.test_fraction
         f.attrs["test_after"] = str(cfg.test_after) if cfg.test_after is not None else ""
         f.attrs["seed"] = seed
+        f.attrs["stations"] = json.dumps(sorted(mats))
         for name in ("dev", "test"):
             f.attrs[f"{name}_events"] = json.dumps(sorted(e for e, s in ev_split.items()
                                                           if s == name))
@@ -292,6 +334,7 @@ def create_dataset(cfg) -> int:
     tmp.replace(out)
 
     n_win = Counter(split)
+    _log_per_station(win_sta, np.asarray(split), triplets, held)
     log.info("Training: %d positive pairs -> %d triplets (both orderings, up to %d negatives "
              "each; %d orderings had fewer negatives available)", n_pos_pairs, len(triplets),
              cfg.neg_per_pos, n_short)

@@ -79,6 +79,15 @@ def read_snippet(row, params):
     if any(abs(tr.stats.sampling_rate - sr) > 1e-6 for tr in st):
         log.warning("%s: not sampled at %g Hz; skipped", row["file"], sr)
         return None
+    want = (row["network"], row["station"])
+    other = sorted({f"{tr.stats.network}.{tr.stats.station}" for tr in st
+                    if (tr.stats.network, tr.stats.station) != want})
+    if other:
+        # Pairs are only ever formed within one station; a file holding another station's
+        # traces would silently correlate two stations, so it is refused.
+        log.warning("%s: listed as %s.%s but holds traces of %s; skipped", row["file"], *want,
+                    ", ".join(other))
+        return None
     p = UTCDateTime(row["p_time"])
     t0 = p - params["cc_pre"] - params["max_shift"]
     npts = int(round((params["cc_pre"] + params["cc_post"] + 2 * params["max_shift"]) * sr)) + 1
@@ -146,10 +155,18 @@ class _Progress:
                  _fmt_time(elapsed), _fmt_time(left) if left == left else "?")
 
 
-def _station_pairs(streams, events, params, cores, progress=None, station=""):
-    """Yield (event_1, event_2, cc, shift, shifts) for every pair of prepared streams."""
+def _station_pairs(streams, events, params, cores, progress=None, station="", n_nan=None):
+    """Yield (event_1, event_2, cc, shift, shifts) for every pair of prepared streams.
+
+    All streams must come from one station (``station``, NET.STA): correlations are never
+    computed between stations. ``n_nan`` (a one-element list) counts pairs eqcorrscan could
+    not correlate because no channel codes match (e.g. the location code or band changed).
+    """
     from eqcorrscan.utils.clustering import cross_chan_correlation
 
+    codes = {f"{tr.stats.network}.{tr.stats.station}" for st in streams for tr in st}
+    if station and codes != {station}:
+        raise RuntimeError(f"streams for {station} include other stations: {sorted(codes)}")
     shift_len = 2 * params["max_shift"]  # eqcorrscan trims shift_len/2 off each template end
     individual = params["individual_shifts"]
     for i in range(len(streams) - 1):
@@ -162,6 +179,8 @@ def _station_pairs(streams, events, params, cores, progress=None, station=""):
             progress.add(len(others), station)
         for j, (c, shifts) in enumerate(zip(coh, pos)):
             if not np.isfinite(c):
+                if n_nan is not None:
+                    n_nan[0] += 1
                 continue
             shifts = np.atleast_1d(shifts)
             shifts = shifts[np.isfinite(shifts)]
@@ -184,6 +203,7 @@ def calculate_cc(cfg) -> int:
     values = out / "cc_values.csv"
     tmp = values.with_suffix(".csv.part")
     n_pairs = n_skipped = 0
+    n_nan = [0]
     t_start = time.monotonic()
     total = sum(len(r) * (len(r) - 1) // 2 for r in by_station.values())
     progress = _Progress(total)
@@ -215,7 +235,7 @@ def calculate_cc(cfg) -> int:
                      n_ok * (n_ok - 1) // 2)
             n = 0
             for ev1, ev2, c, shift, shifts in _station_pairs(streams, events, params, cores,
-                                                             progress, code):
+                                                             progress, code, n_nan):
                 writer.writerow([code, ev1, ev2, f"{c:.5f}", f"{shift:.4f}", shifts])
                 n += 1
             n_pairs += n
@@ -227,5 +247,9 @@ def calculate_cc(cfg) -> int:
     meta = dict(params, index=str(index_path(cfg)),
                 created=str(UTCDateTime()))
     (out / "cc_params.json").write_text(json.dumps(meta, indent=2))
-    log.info("Wrote %s (%d pairs at %d stations; %d snippets unusable) and cc_params.json", values, n_pairs, len(by_station), n_skipped)
+    log.info("Wrote %s (%d pairs at %d stations, each pair within one station; %d snippets "
+             "unusable) and cc_params.json", values, n_pairs, len(by_station), n_skipped)
+    if n_nan[0]:
+        log.warning("%d pairs had no matching channel codes (location code or band changed at "
+                    "the station) and were left out", n_nan[0])
     return 0

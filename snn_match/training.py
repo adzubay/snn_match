@@ -1,7 +1,9 @@
-"""Helpers for the station-specific siamese (triplet) notebook: loading, tf.data, evaluation, plots.
+"""Helpers for the siamese (triplet) notebook: loading, tf.data, evaluation, plots.
 
-The model itself lives in the notebook. Everything here works on one station's part of a
-``create-dataset`` file.
+The model itself lives in the notebook. Everything here works on one or several stations of a
+``create-dataset`` file. With several stations one encoder is trained on all of them, but every
+triplet uses windows of a single station, and every held-out query is only ranked against
+windows of its own station.
 """
 
 from collections import Counter
@@ -22,8 +24,10 @@ def list_stations(path) -> Counter:
 
 @dataclass
 class StationData:
-    """One station's windows, triplets and validation queries (indices refer to ``X``)."""
-    station: str
+    """The windows, triplets and held-out queries of one or more stations (indices refer to
+    ``X``). Triplets and query pairs never mix stations (see ``check_no_leakage``)."""
+    stations: tuple               # the NET.STA codes loaded
+    window_station: np.ndarray    # NET.STA of each window
     X: np.ndarray                 # [n, npts, 3] float32, peak-normalised (Z, N/1, E/2)
     event_id: np.ndarray
     split: np.ndarray             # "train" | "dev" | "test" per window
@@ -32,12 +36,17 @@ class StationData:
     triplets: np.ndarray          # [m, 3] anchor, positive, negative
     cc_ap: np.ndarray
     cc_an: np.ndarray
-    query_pairs: np.ndarray       # [k, 2] query, reference (every reference at the station)
+    query_pairs: np.ndarray       # [k, 2] query, reference (every reference at its station)
     query_cc: np.ndarray          # [k] their cc
     attrs: dict = field(default_factory=dict)
     eval_split: str = "dev"       # which held-out events query_pairs belong to
     held_out: dict = field(default_factory=dict)  # "dev" / "test" -> (pairs, cc)
     path: str = ""                # the dataset file
+
+    @property
+    def station(self) -> str:
+        """The station code if one is loaded, else a short label like "3 stations"."""
+        return self.stations[0] if len(self.stations) == 1 else f"{len(self.stations)} stations"
 
     def for_split(self, name: str) -> "StationData":
         """The same data (arrays shared, not copied) with the queries of ``name`` ("dev" or
@@ -55,33 +64,77 @@ class StationData:
     def summary(self) -> str:
         n = Counter(self.split)
         q = {s: len(np.unique(p[:, 0])) for s, (p, _) in self.held_out.items()}
-        return (f"{self.station}: {len(self.X)} windows ({n['train']} train, {n['dev']} dev, "
+        head = (f"{self.station}: {len(self.X)} windows ({n['train']} train, {n['dev']} dev, "
                 f"{n['test']} test), {len(self.triplets)} triplets from "
                 f"{len(np.unique(self.triplets[:, :2]))} anchor/positive windows; queries: "
                 + ", ".join(f"{q[s]} {s}" for s in q)
                 + f"; window {self.X.shape[1]} samples x 3 at "
                 f"{self.attrs.get('sr', float('nan')):g} Hz")
+        if len(self.stations) == 1:
+            return head
+        tri = Counter(self.window_station[self.triplets[:, 0]])
+        qs = {s: Counter(self.window_station[np.unique(p[:, 0])])
+              for s, (p, _) in self.held_out.items()}
+        lines = [head, f"  {'station':<12} {'windows':>8} {'train':>6} {'dev':>5} {'test':>5} "
+                       f"{'triplets':>9} " + " ".join(f"{s + ' q':>7}" for s in qs)]
+        for sta in self.stations:
+            m = self.window_station == sta
+            c = Counter(self.split[m])
+            lines.append(f"  {sta:<12} {int(m.sum()):>8} {c['train']:>6} {c['dev']:>5} "
+                         f"{c['test']:>5} {tri[sta]:>9} "
+                         + " ".join(f"{qs[s][sta]:>7}" for s in qs))
+        return "\n".join(lines)
 
 
-def load_station(path, netsta) -> StationData:
-    """Load the windows of ``netsta`` and re-index its triplets and dev/test query pairs.
+def _station_list(stations, have) -> list:
+    """None / "all" -> every station in ``have``; "A,B" or a list -> those (checked)."""
+    if stations is None or (isinstance(stations, str) and stations.strip().lower() == "all"):
+        return sorted(have)
+    if isinstance(stations, str):
+        stations = [s.strip() for s in stations.split(",") if s.strip()]
+    sel = list(dict.fromkeys(stations))
+    missing = [s for s in sel if s not in have]
+    if missing or not sel:
+        listing = ", ".join(f"{s} ({n})" for s, n in have.most_common())
+        raise ValueError(f"not in the dataset: {', '.join(missing) or '(no station given)'}; "
+                         f"stations there: {listing}")
+    return sel
 
-    ``query_pairs`` hold the dev queries; ``data.for_split("test")`` gives the test ones.
-    Datasets from before the dev/test split (group ``val``) load with ``val`` as dev.
+
+def _read_rows(ds, idx) -> np.ndarray:
+    """ds[idx] for sorted indices, read as contiguous runs (a station's windows are one block
+    in create-dataset files, so this is a few slices instead of one read per window)."""
+    if len(idx) == ds.shape[0]:
+        return ds[:]
+    out = np.empty((len(idx),) + ds.shape[1:], dtype=ds.dtype)
+    breaks = np.flatnonzero(np.diff(idx) != 1) + 1
+    pos = 0
+    for run in np.split(idx, breaks):
+        if len(run):
+            out[pos:pos + len(run)] = ds[int(run[0]):int(run[-1]) + 1]
+            pos += len(run)
+    return out
+
+
+def load_stations(path, stations=None) -> StationData:
+    """Load the windows of ``stations`` (None or "all": every station; or "NET.STA,NET.STA" or a
+    list) with their triplets and dev/test query pairs, re-indexed into the loaded ``X``.
+
+    Every triplet and query pair in a create-dataset file belongs to one station, so selecting
+    stations keeps them whole. ``query_pairs`` hold the dev queries; ``data.for_split("test")``
+    gives the test ones. Datasets from before the dev/test split (group ``val``) load with
+    ``val`` as dev.
     """
     with h5py.File(path, "r") as f:
-        stations = f["windows/station"].asstr()[:]
-        if netsta not in set(stations):
-            have = ", ".join(f"{s} ({n})" for s, n in Counter(stations).most_common())
-            raise ValueError(f"{netsta} is not in {path}; stations there: {have}")
-        keep = np.flatnonzero(stations == netsta)
-        new = np.full(len(stations), -1, dtype=np.int64)
+        win_sta = f["windows/station"].asstr()[:]
+        sel = _station_list(stations, Counter(win_sta))
+        keep = np.flatnonzero(np.isin(win_sta, sel))
+        new = np.full(len(win_sta), -1, dtype=np.int64)
         new[keep] = np.arange(len(keep))
 
         tri = f["train/triplets"][:]
-        sel = stations[tri[:, 0]] == netsta
-        tri = tri[sel]
-        assert (stations[tri] == netsta).all(), "a triplet mixes stations"
+        tsel = np.isin(win_sta[tri[:, 0]], sel)
+        tri = tri[tsel]
         held = {}
         for name, group in (("dev", "dev"), ("test", "test"), ("dev", "val")):
             if name in held or group not in f:
@@ -90,33 +143,44 @@ def load_station(path, netsta) -> StationData:
                 raise ValueError(f"{path} has no {group}/all_pairs; rebuild it with the current "
                                  "create-dataset")
             ap, acc = f[f"{group}/all_pairs"][:], f[f"{group}/all_cc"][:]
-            qsel = stations[ap[:, 0]] == netsta if len(ap) else np.zeros(0, bool)
+            qsel = np.isin(win_sta[ap[:, 0]], sel) if len(ap) else np.zeros(0, bool)
             held[name] = (new[ap[qsel]].astype(np.int32).reshape(-1, 2), acc[qsel])
         held.setdefault("dev", (np.zeros((0, 2), np.int32), np.zeros(0, np.float32)))
         split = f["windows/split"].asstr()[:][keep]
         split = np.where(split == "val", "dev", split)  # older files
 
-        return StationData(
-            station=netsta,
-            X=f["X"][np.sort(keep)].astype(np.float32),
+        data = StationData(
+            stations=tuple(sel),
+            window_station=win_sta[keep],
+            X=_read_rows(f["X"], keep).astype(np.float32),
             event_id=f["windows/event_id"].asstr()[:][keep],
             split=split,
             magnitude=f["windows/magnitude"][:][keep],
             p_time=f["windows/p_time"][:][keep],
-            triplets=new[tri].astype(np.int32),
-            cc_ap=f["train/cc_ap"][:][sel],
-            cc_an=f["train/cc_an"][:][sel],
+            triplets=new[tri].astype(np.int32).reshape(-1, 3),
+            cc_ap=f["train/cc_ap"][:][tsel],
+            cc_an=f["train/cc_an"][:][tsel],
             query_pairs=held["dev"][0],
             query_cc=held["dev"][1],
             attrs={k: (v.item() if hasattr(v, "item") else v) for k, v in f.attrs.items()},
             held_out=held,
             path=str(path),
         )
+    if (data.triplets < 0).any() or any((p < 0).any() for p, _ in held.values()):
+        raise ValueError("a triplet or query pair refers to a window of an unloaded station; "
+                         "the dataset mixes stations (rebuild it with the current create-dataset)")
+    return data
+
+
+def load_station(path, netsta) -> StationData:
+    """One station's data (``load_stations(path, [netsta])``)."""
+    return load_stations(path, [netsta])
 
 
 def check_no_leakage(data: StationData) -> None:
-    """Held-out (dev/test) windows must not appear in any training triplet, and each split's
-    queries must be windows of that split."""
+    """Held-out (dev/test) windows must not appear in any training triplet, each split's
+    queries must be windows of that split, no event may be in two splits, and no triplet or
+    query pair may mix stations."""
     used = np.unique(data.triplets)
     bad = used[data.split[used] != "train"]
     assert not len(bad), f"{len(bad)} held-out windows appear in training triplets"
@@ -126,6 +190,32 @@ def check_no_leakage(data: StationData) -> None:
     ev = {s: set(data.event_id[data.split == s]) for s in ("train", "dev", "test")}
     assert not (ev["train"] & ev["dev"]) and not (ev["train"] & ev["test"]) \
         and not (ev["dev"] & ev["test"]), "an event is in more than one split"
+    ws = data.window_station
+    t = ws[data.triplets]
+    n_mix = int(np.sum((t[:, 0] != t[:, 1]) | (t[:, 0] != t[:, 2])))
+    assert not n_mix, f"{n_mix} triplets mix stations"
+    for name, (pairs, _) in data.held_out.items():
+        assert (ws[pairs[:, 0]] == ws[pairs[:, 1]]).all(), \
+            f"a {name} query is paired with another station's window"
+
+
+def cap_per_station(data: StationData, rows, max_per_station, seed: int = 0) -> np.ndarray:
+    """At most ``max_per_station`` of the triplet ``rows`` per station, drawn at random.
+
+    The number of triplets grows with the square of a station's event count, so one busy
+    station can dominate training. ``None`` keeps every row.
+    """
+    rows = np.asarray(rows)
+    if max_per_station is None:
+        return rows
+    rng = np.random.default_rng(seed)
+    sta = data.window_station[data.triplets[rows, 0]]
+    out = []
+    for s in np.unique(sta):
+        r = rows[sta == s]
+        out.append(rng.choice(r, size=max_per_station, replace=False)
+                   if len(r) > max_per_station else r)
+    return np.sort(np.concatenate(out)) if out else rows
 
 
 def split_monitor(data: StationData, fraction: float, seed: int = 0):
@@ -214,10 +304,11 @@ def _ndcg(gains_in_rank_order, ideal_gains, k):
 
 
 def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None,
-                rank=None) -> list:
+                rank=None, station=None) -> list:
     """Per-query retrieval scores.
 
-    For each held-out query, references are the other windows at the station (``pool="train"``:
+    For each held-out query, references are the other windows at the query's own station
+    (never another station's) (``pool="train"``:
     training events only, i.e. the known catalogue; ``"all"``: also other held-out events), ranked
     by squared embedding distance (nearest first). Scores per query:
 
@@ -230,12 +321,15 @@ def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None
       (0.5 = no separation, 1 = every high-cc reference is nearer than every dissimilar one).
 
     ``rank`` overrides the ordering: a function (query, refs) -> refs in rank order (used for
-    the random baseline).
+    the random baseline). ``station`` limits the queries to one NET.STA.
     """
     pos_cc = data.attrs.get("pos_cc", 0.8) if pos_cc is None else pos_cc
     neg_cc = data.attrs.get("neg_cc", 0.5)
     rows = []
-    for q in data.queries:
+    queries = data.queries
+    if station is not None:
+        queries = queries[data.window_station[queries] == station]
+    for q in queries:
         sel = data.query_pairs[:, 0] == q
         refs, cc = data.query_pairs[sel, 1], data.query_cc[sel]
         if pool == "train":
@@ -254,7 +348,8 @@ def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None
         auc = float(np.mean(hi[:, None] < lo[None, :])) if len(hi) and len(lo) else np.nan
         gains = np.clip(cc, 0, None)
         best = int(np.argmax(cc))
-        row = dict(query=int(q), event_id=data.event_id[q], n_refs=len(refs),
+        row = dict(query=int(q), station=str(data.window_station[q]),
+                   event_id=data.event_id[q], n_refs=len(refs),
                    n_pos=int((cc >= pos_cc).sum()), best_cc=float(cc.max()),
                    nn_cc=float(cc[order[0]]),
                    best_rank=int(np.flatnonzero(order == best)[0]) + 1, auc=auc)
@@ -278,12 +373,41 @@ def summarize(rows, ks=(1, 5, 10)) -> dict:
     return out
 
 
-def random_baseline(data, pool="train", ks=(1, 5, 10), n_draws=200, seed=0) -> dict:
+def random_baseline(data, pool="train", ks=(1, 5, 10), n_draws=200, seed=0,
+                    station=None) -> dict:
     """Average scores of a random ranking (what an encoder that learned nothing would get)."""
     rng = np.random.default_rng(seed)
-    draws = [summarize(query_table(None, data, pool, ks, rank=lambda q, r: rng.permutation(r)),
-                       ks) for _ in range(n_draws)]
+    draws = [summarize(query_table(None, data, pool, ks, rank=lambda q, r: rng.permutation(r),
+                                   station=station), ks) for _ in range(n_draws)]
     return {k: float(np.mean([d[k] for d in draws])) for k in draws[0]}
+
+
+def station_breakdown(embeddings: dict, data: StationData, pool="train", ks=(1, 5, 10),
+                      metric=None, seed=0, n_draws=50) -> dict:
+    """Print one row per station: its scored queries and ``metric`` (default ndcg@max(ks)) for
+    each encoding in ``embeddings`` ({name: emb}) and for a random ranking.
+
+    Every query is ranked only against its own station's windows, so each row is that
+    station's retrieval quality. Returns {station: {method: summary}}.
+    """
+    metric = metric or f"ndcg@{ks[-1]}"
+    rows = {name: query_table(e, data, pool, ks) for name, e in embeddings.items()}
+    names = list(embeddings) + ["random"]
+    width = max([len(s) for s in data.stations] + [7]) + 2
+    cols = [max(9, len(n) + 2) for n in names]
+    print(f"{metric} per station (pool = {pool}, {data.eval_split} queries)")
+    print(f"{'station':<{width}}{'queries':>8}" + "".join(f"{n:>{c}}" for n, c in zip(names, cols)))
+    out = {}
+    for sta in data.stations:
+        res = {name: summarize([r for r in rr if r["station"] == sta], ks)
+               for name, rr in rows.items()}
+        n_q = next(iter(res.values()), {}).get("queries", 0) if res else 0
+        res["random"] = (random_baseline(data, pool, ks, n_draws, seed, station=sta)
+                         if n_q else {})
+        out[sta] = res
+        print(f"{sta:<{width}}{n_q:>8}" + "".join(f"{res[n].get(metric, np.nan):>{c}.3f}"
+                                                   for n, c in zip(names, cols)))
+    return out
 
 
 def compare_table(results: dict):
@@ -328,7 +452,8 @@ def _pooled_auc(d_hi, d_lo):
 
 
 def all_station_pairs(data: StationData, cc_values=None):
-    """(i, j, cc) for every pair of this station's windows in calculate-cc's cc_values.csv.
+    """(i, j, cc) for every pair of windows at the same loaded station in calculate-cc's
+    cc_values.csv (calculate-cc only correlates within a station).
 
     ``cc_values`` defaults to <dataset folder>/cc/cc_values.csv (the dataset's outdir). Pairs whose
     windows overlap in time are left out, as in create-dataset.
@@ -339,18 +464,21 @@ def all_station_pairs(data: StationData, cc_values=None):
     path = Path(cc_values) if cc_values else Path(data.path).parent / "cc" / "cc_values.csv"
     if not path.is_file():
         raise FileNotFoundError(f"{path} not found; pass cc_values= (calculate-cc output)")
-    index = {e: k for k, e in enumerate(data.event_id)}
+    index = {(st, e): k for k, (st, e) in enumerate(zip(data.window_station, data.event_id))}
+    loaded = set(data.stations)
     ii, jj, cc = [], [], []
     with open(path, newline="") as fh:
         for r in csv.DictReader(fh):
-            if r["station"] != data.station:
+            if r["station"] not in loaded:
                 continue
-            i, j = index.get(r["event_1"]), index.get(r["event_2"])
+            i = index.get((r["station"], r["event_1"]))
+            j = index.get((r["station"], r["event_2"]))
             if i is not None and j is not None:
                 ii.append(i)
                 jj.append(j)
                 cc.append(float(r["cc"]))
-    ii, jj, cc = np.array(ii), np.array(jj), np.array(cc, dtype=np.float32)
+    ii, jj = np.array(ii, dtype=np.int64), np.array(jj, dtype=np.int64)
+    cc = np.array(cc, dtype=np.float32)
     span = data.attrs.get("pre_pick", 0.0) + data.attrs.get("post_pick", 0.0)
     keep = np.abs(data.p_time[ii] - data.p_time[jj]) >= span
     return ii[keep], jj[keep], cc[keep]
@@ -386,7 +514,7 @@ def _cc_distance_trend(cc, d, width=0.05, min_count=20):
 
 def plot_distance_vs_cc(results: dict, data: StationData, pool="train", style="density",
                         points="queries", cc_values=None, bins=(100, 80), max_points=50_000,
-                        seed=0):
+                        seed=0, station=None, per_station=True):
     """Squared distance vs. cc, one panel per method.
 
     ``points="queries"`` (default): every query-reference pair of ``data``'s held-out split
@@ -402,9 +530,24 @@ def plot_distance_vs_cc(results: dict, data: StationData, pool="train", style="d
     points instead, thinning the low-cc ones at random to ``max_points`` (``None`` = all);
     random thinning under-represents sparse regions.
 
-    The pooled AUC in each title always uses every pair."""
+    By default comparisons are per station: one figure per loaded station (``station=None``),
+    or only the figure of ``station``. The cc-distance trend and the AUC then never mix
+    stations, since distances at one station need not be on the same scale as at another even
+    with a shared encoder. ``per_station=False`` (with ``station=None``) instead draws one
+    figure with the pairs of every loaded station together, as a single overview; each pair is
+    still two windows of one station, but the trend and AUC are computed over all of them.
+    Returns {station: {method: AUC}}, with the key "all" for the combined figure.
+
+    The AUC in each title uses every pair in that figure."""
     import matplotlib.pyplot as plt
     from matplotlib.colors import LinearSegmentedColormap, LogNorm
+
+    if station is None and per_station and len(data.stations) > 1:
+        return {sta: plot_distance_vs_cc(results, data, pool, style, points, cc_values, bins,
+                                         max_points, seed, station=sta).get(sta, {})
+                for sta in data.stations}
+    if station is not None and station not in data.stations:
+        raise ValueError(f"{station} is not loaded (have: {', '.join(data.stations)})")
 
     if points == "all":
         q, r, cc = all_station_pairs(data, cc_values)
@@ -420,6 +563,15 @@ def plot_distance_vs_cc(results: dict, data: StationData, pool="train", style="d
         xlabel = "cross-correlation with the query"
     else:
         raise ValueError("points must be 'queries' or 'all'")
+    if station is not None:
+        m = data.window_station[q] == station
+        q, r, cc, seen = q[m], r[m], cc[m], seen[m]
+    key = station if station is not None else (data.stations[0] if len(data.stations) == 1
+                                               else "all")
+    where = key if key != "all" else f"{len(data.stations)} stations (all pairs)"
+    if not len(cc):
+        print(f"{where}: no pairs to plot")
+        return {}
     if style not in ("density", "scatter"):
         raise ValueError("style must be 'density' or 'scatter'")
     pos = data.attrs.get("pos_cc", 0.8)
@@ -428,6 +580,7 @@ def plot_distance_vs_cc(results: dict, data: StationData, pool="train", style="d
     cmap = LinearSegmentedColormap.from_list("density", _DENSITY_RAMP)
 
     fig, axes = plt.subplots(1, len(results), figsize=(5.8 * len(results), 4.4), squeeze=False)
+    aucs = {}
     for ax, (name, emb) in zip(axes[0], results.items()):
         if points == "all":
             d = _pair_distances(emb, q, r)
@@ -461,9 +614,9 @@ def plot_distance_vs_cc(results: dict, data: StationData, pool="train", style="d
             if m.any():
                 ax.scatter(cc[m], d[m], s=40, color=color, edgecolors="white", linewidths=1.0,
                            zorder=3, label=f"{label} ({int(m.sum()):,})")
-        auc = _pooled_auc(d[hi], d[lo])
+        auc = aucs[name] = _pooled_auc(d[hi], d[lo])
         ax.set(xlabel=xlabel, ylabel="squared distance",
-               title=f"{name}: {len(cc):,} pairs, pooled AUC {auc:.2f}")
+               title=f"{where} {name}: {len(cc):,} pairs, AUC {auc:.2f}")
         ax.grid(True, linestyle=":", linewidth=0.5, color="0.8")
         ax.set_axisbelow(True)
     # One legend for all panels, below them, so it never covers data.
@@ -477,6 +630,7 @@ def plot_distance_vs_cc(results: dict, data: StationData, pool="train", style="d
                ncol=len(labels), fontsize=8, frameon=False)
     fig.tight_layout(rect=(0, 0.07, 1, 1))
     plt.show()
+    return {key: aucs}
 
 
 def _ranked_refs(emb, data: StationData, query: int, pool="train"):
@@ -534,7 +688,7 @@ def plot_neighbours(emb, data: StationData, query: int, n=3, pool="train"):
                                 ha="right", va="center", fontsize=8)
     for c in range(3):
         axes[-1, c].set_xlabel("time from P (s)")
-    fig.suptitle(f"{data.station}: held-out event {data.event_id[query]} (black, "
+    fig.suptitle(f"{data.window_station[query]}: held-out event {data.event_id[query]} (black, "
                  f"M{data.magnitude[query]:.2f}) vs. nearest references (red); "
                  f"#distance rank, squared distance, cc, cc rank", fontsize=10)
     fig.tight_layout()
@@ -545,8 +699,9 @@ def show_query(emb, data: StationData, query: int, n=5, pool="train", label=""):
     """Print a query's nearest references with their actual cc rank, then plot them."""
     table = neighbour_table(emb, data, query, n, pool)
     refs = _ranked_refs(emb, data, query, pool)[0]
-    print(f"{label}held-out event {data.event_id[query]} (M{data.magnitude[query]:.2f}), "
-          f"ranked against {len(refs)} references (pool = {pool})")
+    print(f"{label}{data.window_station[query]}: held-out event {data.event_id[query]} "
+          f"(M{data.magnitude[query]:.2f}), ranked against {len(refs)} references at that "
+          f"station (pool = {pool})")
     print(f"{'dist rank':>9} {'sq dist':>8} {'cc':>6} {'cc rank':>8} {'event':>12} {'M':>5} "
           f"{'hours apart':>11}")
     for i, r in enumerate(table):
@@ -570,7 +725,7 @@ def _meta_path(path):
 
 
 def save_encoder(encoder, path, data: StationData, settings: dict = None, history=None) -> None:
-    """Save the encoder (.keras) plus <path>.json: station, dataset, input shape, settings, the
+    """Save the encoder (.keras) plus <path>.json: stations, dataset, input shape, settings, the
     per-epoch training history (for load_history / plot_history) and the events it was trained
     on (used by load_encoder to detect dev/test leakage)."""
     import json
@@ -581,7 +736,8 @@ def save_encoder(encoder, path, data: StationData, settings: dict = None, histor
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     encoder.save(path)
     train_events = sorted(set(data.event_id[np.unique(data.triplets)]))
-    meta = dict(station=data.station, dataset=str(data.path), created=str(UTCDateTime()),
+    meta = dict(station=data.station, stations=list(data.stations), dataset=str(data.path),
+                created=str(UTCDateTime()),
                 input_shape=list(encoder.input_shape[1:]), emb_dim=int(encoder.output_shape[-1]),
                 settings=settings or {},
                 split={k: data.attrs.get(k) for k in ("seed", "pos_cc", "neg_cc", "val_fraction",
@@ -603,11 +759,11 @@ def load_history(path):
 
 
 def load_encoder(path, data: StationData, input_shape):
-    """Load a saved encoder and check it against this station and dataset.
+    """Load a saved encoder and check it against these stations and dataset.
 
     Raises if its input shape differs from ``input_shape`` (window length or MAX_SHIFT_S
-    changed). Warns if it was trained for another station, or on events that are dev/test
-    events here: its scores on those events would then be inflated.
+    changed). Warns if some loaded stations were not in its training data, or if it was trained
+    on events that are dev/test events here: its scores on those events would then be inflated.
     """
     import json
     import warnings
@@ -623,12 +779,16 @@ def load_encoder(path, data: StationData, input_shape):
     mp = _meta_path(path)
     if mp.is_file():
         meta = json.loads(mp.read_text())
-        print(f"loaded {path}: trained {meta.get('created', '?')} for {meta.get('station')} on "
+        trained_sta = meta.get("stations") or [meta.get("station")]
+        print(f"loaded {path}: trained {meta.get('created', '?')} on "
+              f"{', '.join(map(str, trained_sta))} from "
               f"{meta.get('dataset')} ({len(meta.get('train_events', []))} training events)")
         if meta.get("settings"):
             print("  settings:", ", ".join(f"{k}={v}" for k, v in meta["settings"].items()))
-        if meta.get("station") != data.station:
-            warnings.warn(f"encoder was trained for {meta.get('station')}, not {data.station}")
+        unseen = [s for s in data.stations if s not in trained_sta]
+        if unseen:
+            warnings.warn(f"encoder was not trained on {', '.join(unseen)} (trained on "
+                          f"{', '.join(map(str, trained_sta))})")
         trained = set(meta.get("train_events", []))
         for name in ("dev", "test"):
             held = set(data.event_id[data.split == name])
