@@ -10,7 +10,10 @@ readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
     "obspy>=1.4.0,<1.5",  # eqcorrscan 0.5.2 breaks on obspy 1.5 (UTCDateTime.__dict__)
-    "eqcorrscan>=0.5.2",
+    # The PyPI 0.5.2 sdist has a broken [build-system] (requires "pkg-resources",
+    # "os", "sys", ... which don't exist on PyPI) and ships no wheels, so it can't
+    # build. Upstream master fixed this; pin to a known commit until a fixed release.
+    "eqcorrscan @ git+https://github.com/eqcorrscan/EQcorrscan.git@d6565f806d64a7caedf083cbf07f3e1958b80f18",
     "pyyaml>=6.0",
     "matplotlib>=3.5",
     "numpy",
