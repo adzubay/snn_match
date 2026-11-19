@@ -1,21 +1,25 @@
-"""report-sta, report-cat and report-cc. All outputs go to ``<outdir>/reports/``."""
+"""report-sta, report-cat, report-wf and report-cc. All outputs go to ``<outdir>/reports/``."""
 
 import csv
 import json
 import logging
 import math
+from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 
 import matplotlib.dates as mdates
 import numpy as np
-from obspy import read_events, read_inventory
+from obspy import UTCDateTime, read, read_events, read_inventory
 
 from . import plotting
 from .catalog import _read_catalog_csv, catalog_path, catalog_rows
-from .cc import cc_dir, correlation_traces, read_index, read_snippet
+from .cc import (cc_dir, cc_path, correlation_traces, iter_cc, read_cc_params,
+                 read_index, read_snippet, upper_values)
 from .config import ConfigError
 from .plotting import plt
 from .stations import channel_codes, station_positions, staxml_path
+from .waveforms import collect_channels, file_ext
 
 log = logging.getLogger(__name__)
 
@@ -361,6 +365,137 @@ def report_catalog(cfg) -> int:
 
 
 # ---------------------------------------------------------------------------
+# report-wf
+# ---------------------------------------------------------------------------
+def _date_num(ts: float) -> float:
+    """POSIX timestamp -> Matplotlib date number."""
+    return mdates.date2num(datetime.fromtimestamp(ts, timezone.utc).replace(tzinfo=None))
+
+
+def _scan_waveforms(root: Path, fmt: str):
+    """Read headers of the waveform files under root/NET/STA/ -> (files, {trace_id: [(t0, t1, dt)]}).
+
+    Files directly in root (e.g. fetch-wf-events snippets) are not continuous data and are skipped.
+    """
+    files = sorted(f for f in root.rglob(f"*.{file_ext(fmt)}")
+                   if len(f.relative_to(root).parts) >= 3) if root.is_dir() else []
+    segments = defaultdict(list)
+    for path in files:
+        try:
+            stream = read(str(path), headonly=True)
+        except Exception as exc:
+            log.warning("Skipping unreadable file %s: %s", path, exc)
+            continue
+        for tr in stream:
+            st = tr.stats
+            segments[tr.id].append((st.starttime.timestamp,
+                                    st.endtime.timestamp + st.delta,
+                                    st.delta))
+    return files, segments
+
+
+def _merge(segs):
+    """Merge touching/overlapping [start, end] segments."""
+    merged = []
+    for start, end, delta in sorted(segs):
+        if merged and start <= merged[-1][1] + 0.5 * delta:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end, delta])
+    return merged
+
+
+def _coverage(segs, t0: float, t1: float) -> float:
+    if t1 <= t0:
+        return 0.0
+    covered = sum(max(0.0, min(e, t1) - max(s, t0)) for s, e, _ in segs)
+    return 100.0 * covered / (t1 - t0)
+
+
+def report_waveforms(cfg) -> int:
+    from .cut import wf_root
+
+    root = wf_root(cfg)
+    files, segments = _scan_waveforms(root, cfg.format)
+    if not files:
+        raise FileNotFoundError(
+            f"no .{file_ext(cfg.format)} files found under {root} (run fetch-wf first)"
+        )
+    merged = {cid: _merge(segs) for cid, segs in segments.items()}
+    if not merged:
+        raise RuntimeError("none of the waveform files could be read")
+
+    # If station metadata is available, also list expected channels that have
+    # no data at all, so gaps show up as empty rows rather than missing rows.
+    sx = staxml_path(cfg)
+    if sx.is_file() and cfg.starttime is not None and cfg.endtime is not None:
+        try:
+            expected = collect_channels(read_inventory(str(sx)), cfg)
+            for (net, sta), chans in expected.items():
+                for loc, cha in chans:
+                    merged.setdefault(f"{net}.{sta}.{loc}.{cha}", [])
+        except Exception as exc:
+            log.warning("Could not add expected channels from %s: %s", sx, exc)
+
+    starts = [seg[0] for segs in merged.values() for seg in segs]
+    ends = [seg[1] for segs in merged.values() for seg in segs]
+    t0 = cfg.starttime.timestamp if cfg.starttime is not None else min(starts)
+    t1 = cfg.endtime.timestamp if cfg.endtime is not None else max(ends)
+
+    ids = sorted(merged, key=lambda c: tuple(c.split(".")))
+    n = len(ids)
+    coverage = {cid: _coverage(merged[cid], t0, t1) for cid in ids}
+
+    fig, ax = plt.subplots(figsize=(13, max(3.0, 0.22 * n + 1.8)))
+    prev_sta = None
+    for row, cid in enumerate(ids):
+        segs = merged[cid]
+        if segs:
+            xranges = [(_date_num(s), _date_num(e) - _date_num(s)) for s, e, _ in segs]
+            ax.broken_barh(xranges, (row - 0.4, 0.8), facecolors="tab:blue")
+        sta_key = ".".join(cid.split(".")[:2])
+        if prev_sta is not None and sta_key != prev_sta:
+            ax.axhline(row - 0.5, color="0.6", linewidth=0.6)
+        prev_sta = sta_key
+
+    fontsize = 8 if n <= 40 else 6 if n <= 100 else 4
+    ax.set_yticks(range(n))
+    ax.set_yticklabels([f"{cid}  ({coverage[cid]:.0f}%)" for cid in ids], fontsize=fontsize)
+    ax.set_ylim(n - 0.5, -0.5)
+    ax.set_xlim(_date_num(t0), _date_num(t1))
+    _format_dates(ax)
+    ax.grid(axis="x", linestyle=":", linewidth=0.5)
+    ax.set_xlabel("Time (UTC)")
+    ax.set_title(
+        f"Waveform data availability: {len({'.'.join(c.split('.')[:2]) for c in ids})} "
+        f"stations, {n} channels  "
+        f"({UTCDateTime(t0).strftime('%Y-%m-%d %H:%M')} to "
+        f"{UTCDateTime(t1).strftime('%Y-%m-%d %H:%M')})"
+    )
+
+    out = _reports_dir(cfg)
+    png = out / "availability.png"
+    fig.savefig(png, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    csv_path = out / "availability.csv"
+    with open(csv_path, "w", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["channel", "coverage_percent", "n_segments", "first_sample", "last_sample"])
+        for cid in ids:
+            segs = merged[cid]
+            writer.writerow([
+                cid,
+                round(coverage[cid], 2),
+                len(segs),
+                UTCDateTime(segs[0][0]).isoformat() if segs else "",
+                UTCDateTime(segs[-1][1]).isoformat() if segs else "",
+            ])
+    log.info("Scanned %d files under %s; wrote %s and %s", len(files), root, png, csv_path)
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # report-cc
 # ---------------------------------------------------------------------------
 N_EXAMPLES = 4  # pairs shown per example figure
@@ -372,19 +507,29 @@ def _reports_dir(cfg) -> Path:
     return path
 
 
-def _load_cc(cfg):
-    d = cc_dir(cfg)
-    values, params = d / "cc_values.csv", d / "cc_params.json"
-    if not values.is_file() or not params.is_file():
-        raise ConfigError(f"no correlations in {d} (run calculate-cc first)")
-    with open(values, newline="") as fh:
-        pairs = list(csv.DictReader(fh))
-    if not pairs:
-        raise ConfigError(f"{values} has no pairs")
-    for p in pairs:
-        p["cc"] = float(p["cc"])
-        p["shift_s"] = float(p["shift_s"])
-    return pairs, json.loads(params.read_text())
+CC_EDGES = np.linspace(-1.0, 1.0, 4001)  # fine histogram bins; plots show 0.02-wide bins
+SAMPLE = 50_000                          # random pairs per scatter / box plot
+
+
+def _sample_pairs(n, k, rng):
+    """About ``k`` random pairs i < j of n items (uniform over pairs)."""
+    i, j = rng.integers(0, n, size=(2, k))
+    keep = i != j
+    i, j = i[keep], j[keep]
+    return np.minimum(i, j), np.maximum(i, j)
+
+
+def _separation_km_arr(e1, e2) -> np.ndarray:
+    """Hypocentre separations (km) for arrays of (lat, lon, depth) rows."""
+    from obspy.geodetics import locations2degrees
+
+    horiz = locations2degrees(e1[:, 0], e1[:, 1], e2[:, 0], e2[:, 1]) * 111.19
+    return np.hypot(horiz, e1[:, 2] - e2[:, 2])
+
+
+def _hist_percentile(counts, q):
+    cdf = np.cumsum(counts) / counts.sum()
+    return CC_EDGES[1:][np.searchsorted(cdf, q / 100.0)]
 
 
 def _separation_km(a, b) -> float:
@@ -396,36 +541,41 @@ def _separation_km(a, b) -> float:
     return math.hypot(horiz, float(a["ev_depth_km"]) - float(b["ev_depth_km"]))
 
 
-def _plot_distribution(pairs, events, png, title):
-    """Histogram, per-station box plots (when there are several stations) and cc vs. separation."""
-    cc = np.array([p["cc"] for p in pairs])
-    by_sta = {}
-    for p in pairs:
-        by_sta.setdefault(p["station"], []).append(p["cc"])
-    multi = len(by_sta) > 1
+def _plot_distribution(counts, box, sep, cc_s, png, title):
+    """Histogram (all pairs), per-station box plots (when there are several stations; random
+    pairs) and cc vs. separation (random pairs).
 
+    ``counts``: pair counts in CC_EDGES bins; ``box``: {station: (n_pairs, sample of cc)};
+    ``sep``, ``cc_s``: separation and cc of a random sample of pairs.
+    """
+    multi = len(box) > 1
+    n = int(counts.sum())
     fig, axes = plt.subplots(1, 3 if multi else 2, figsize=(16 if multi else 11, 4.5))
     ax = axes[0]
-    ax.hist(cc, bins=np.linspace(min(0.0, cc.min()), 1, 51), color="#3b6ea8")
+    coarse = counts.reshape(-1, 40).sum(axis=1)
+    edges = CC_EDGES[::40]
+    ax.stairs(coarse, edges, fill=True, color="#3b6ea8")
+    lo = edges[:-1][coarse > 0].min() if n else 0.0
+    ax.set_xlim(min(0.0, lo), 1)
     for q, ls in ((50, "-"), (90, "--"), (99, ":")):
-        v = np.percentile(cc, q)
+        v = _hist_percentile(counts, q)
         ax.axvline(v, color="k", ls=ls, lw=1, label=f"{q}th pct: {v:.2f}")
-    ax.set(xlabel="cross-correlation", ylabel="event pairs", title=f"{title} ({len(cc)} pairs)")
+    ax.set(xlabel="cross-correlation", ylabel="event pairs", title=f"{title} ({n:,} pairs)")
     ax.legend(fontsize=8)
 
     if multi:
         ax = axes[1]
-        stations = sorted(by_sta, key=lambda s: np.median(by_sta[s]))
-        ax.boxplot([by_sta[s] for s in stations], vert=False, showfliers=False)
+        stations = sorted(box, key=lambda s: np.median(box[s][1]))
+        ax.boxplot([box[s][1] for s in stations], vert=False, showfliers=False)
         ax.set_yticks(range(1, len(stations) + 1),
-                      [f"{s} ({len(by_sta[s])})" for s in stations], fontsize=7)
-        ax.set(xlabel="cross-correlation", title="Per station (pairs within the station)")
+                      [f"{s} ({box[s][0]:,})" for s in stations], fontsize=7)
+        ax.set(xlabel="cross-correlation",
+               title=f"Per station (up to {SAMPLE:,} random pairs each)")
 
     ax = axes[-1]
-    sep = [_separation_km(events[p["event_1"]], events[p["event_2"]]) for p in pairs]
-    ax.scatter(sep, cc, s=4, alpha=0.4, color="#3b6ea8", edgecolors="none")
+    ax.scatter(sep, cc_s, s=3, alpha=0.3, color="#3b6ea8", edgecolors="none")
     ax.set(xlabel="inter-event distance (km)", ylabel="cross-correlation",
-           title="Correlation vs. hypocentre separation")
+           title=f"cc vs. hypocentre separation ({len(cc_s):,} random pairs)")
     ax.set_xscale("symlog", linthresh=1)
     fig.tight_layout()
     fig.savefig(png, dpi=150)
@@ -479,78 +629,112 @@ def _plot_examples(chosen, rows, events, params, title, png):
     plt.close(fig)
 
 
-def _distinct(ranked, n):
-    """The first ``n`` pairs with an event pair not already chosen."""
-    out, seen = [], set()
-    for p in ranked:
-        key = (p["event_1"], p["event_2"])
-        if key not in seen:
-            seen.add(key)
-            out.append(p)
-        if len(out) == n:
-            break
-    return out
+def _extreme_pairs(C, n, high=True):
+    """The ``n`` pairs (cc, i, j), i < j, with the highest (or lowest) finite cc."""
+    cand = []
+    sign = 1.0 if high else -1.0
+    for i in range(len(C) - 1):
+        row = sign * C[i, i + 1:]
+        ok = np.nonzero(np.isfinite(row))[0]
+        if ok.size == 0:
+            continue
+        top = ok[np.argsort(row[ok])[-n:]]
+        cand += [(sign * row[t], i, i + 1 + t) for t in top]
+    cand.sort(key=lambda c: c[0], reverse=high)
+    return cand[:n]
 
 
-def _station_report(sta, pairs, rows, events, params, out, window):
+def _station_report(s, vals, counts, sample, rows, events, params, out, window):
     """reports/cc/<NET.STA>/: distribution and highest/lowest example pairs of one station."""
-    d = out / "cc" / sta
+    d = out / "cc" / s.station
     d.mkdir(parents=True, exist_ok=True)
-    _plot_distribution(pairs, events, d / "cc_distribution.png", sta)
-    ranked = sorted(pairs, key=lambda p: p["cc"])
-    n = min(N_EXAMPLES, len(ranked) // 2 or 1)
-    for name, chosen, label in (("high", _distinct(ranked[::-1], n), "Highest"),
-                                ("low", _distinct(ranked, n), "Lowest")):
+    i, j, sep, cc_s = sample
+    _plot_distribution(counts, {s.station: (len(vals), cc_s)}, sep, cc_s,
+                       d / "cc_distribution.png", s.station)
+    n = min(N_EXAMPLES, len(vals) // 2 or 1)
+    for name, label, high in (("high", "Highest", True), ("low", "Lowest", False)):
+        chosen = []
+        for c, a, b in _extreme_pairs(s.cc, n, high):
+            shift_s, per = s.pair_shift(a, b)
+            chosen.append(dict(station=s.station, event_1=s.events[a], event_2=s.events[b],
+                               cc=float(c), shift_s=shift_s,
+                               shifts_s=";".join(f"{x:.4f}" for x in per) if per else ""))
         _plot_examples(chosen, rows, events, params,
-                       f"{sta}: {label.lower()} cross-correlation ({window})",
+                       f"{s.station}: {label.lower()} cross-correlation ({window})",
                        d / f"cc_examples_{name}.png")
     return d
 
 
 def report_cc(cfg) -> int:
-    pairs, params = _load_cc(cfg)
+    path = cc_path(cfg)
+    if not path.is_file():
+        raise ConfigError(f"no correlations in {cc_dir(cfg)} (run calculate-cc first)")
+    params = read_cc_params(path)
     index = read_index(cfg)
     rows = {(f"{r['network']}.{r['station']}", r["event_id"]): r for r in index}
     events = {r["event_id"]: r for r in index}
-    missing = [p for p in pairs if (p["station"], p["event_1"]) not in rows
-               or (p["station"], p["event_2"]) not in rows]
-    if missing:
-        log.warning("%d pairs refer to snippets no longer in the index; they are left out",
-                    len(missing))
-        drop = {id(p) for p in missing}
-        pairs = [p for p in pairs if id(p) not in drop]
-    if not pairs:
-        raise ConfigError("no correlation pairs match the snippet index")
-
-    by_sta = {}
-    for p in pairs:
-        by_sta.setdefault(p["station"], []).append(p)
+    hypo = {e: (float(r["ev_latitude"]), float(r["ev_longitude"]), float(r["ev_depth_km"]))
+            for e, r in events.items()}
+    rng = np.random.default_rng(0)
 
     out = _reports_dir(cfg)
-    png = out / "cc_distribution.png"
-    _plot_distribution(pairs, events, png, "All stations")
-    log.info("Wrote %s (overview of %d stations)", png, len(by_sta))
-
     window = (f"{params['freqmin']:g}-{params['freqmax']:g} Hz, window P-{params['cc_pre']:g} s "
               f"to P+{params['cc_post']:g} s, shift up to ±{params['max_shift']:g} s")
+    total = np.zeros(len(CC_EDGES) - 1, np.int64)
+    box, all_sep, all_cc = {}, [], []
+    n_missing = 0
     summary = out / "cc_stations.csv"
     with open(summary, "w", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(["station", "pairs", "events", "median_cc", "p90_cc", "max_cc",
                     "pairs_ge_0.8", "pairs_ge_0.9"])
-        for k, (sta, sp) in enumerate(sorted(by_sta.items()), 1):
-            d = _station_report(sta, sp, rows, events, params, out, window)
-            cc = np.array([p["cc"] for p in sp])
-            n_ev = len({e for p in sp for e in (p["event_1"], p["event_2"])})
-            w.writerow([sta, len(cc), n_ev, f"{np.median(cc):.4f}",
-                        f"{np.percentile(cc, 90):.4f}", f"{cc.max():.4f}",
-                        int((cc >= 0.8).sum()), int((cc >= 0.9).sum())])
-            log.info("[%d/%d] %s: %d pairs of %d events, median cc %.3f, %d >= 0.8 -> %s/", k,
-                     len(by_sta), sta, len(cc), n_ev, np.median(cc), int((cc >= 0.8).sum()), d)
+        for k, s in enumerate(iter_cc(path, shifts=True), 1):
+            keep = [i for i, e in enumerate(s.events) if (s.station, e) in rows]
+            if len(keep) < len(s.events):
+                n_missing += len(s.events) - len(keep)
+                ix = np.ix_(keep, keep)
+                s.cc, s.events = s.cc[ix], [s.events[i] for i in keep]
+                if s.shift is not None:
+                    s.shift = s.shift[ix]
+                if s.shifts is not None:
+                    s.shifts = s.shifts[ix]
+            vals = upper_values(s.cc)
+            vals = vals[np.isfinite(vals)]
+            if not len(vals):
+                continue
+            counts = np.histogram(vals, CC_EDGES)[0]
+            total += counts
+            i, j = _sample_pairs(len(s.events), SAMPLE, rng)
+            cc_s = s.cc[i, j]
+            ok = np.isfinite(cc_s)
+            i, j, cc_s = i[ok], j[ok], cc_s[ok]
+            h = np.array([hypo[e] for e in s.events])
+            sep = _separation_km_arr(h[i], h[j])
+            box[s.station] = (len(vals), cc_s)
+            all_sep.append(sep)
+            all_cc.append(cc_s)
+            d = _station_report(s, vals, counts, (i, j, sep, cc_s), rows, events, params, out,
+                                window)
+            med, p90 = np.percentile(vals, [50, 90])
+            n8, n9 = int((vals >= 0.8).sum()), int((vals >= 0.9).sum())
+            w.writerow([s.station, len(vals), len(s.events), f"{med:.4f}", f"{p90:.4f}",
+                        f"{vals.max():.4f}", n8, n9])
+            log.info("[%d] %s: %d pairs of %d events, median cc %.3f, %d >= 0.8 -> %s/", k,
+                     s.station, len(vals), len(s.events), med, n8, d)
+            del s, vals
+    if n_missing:
+        log.warning("%d snippets in the correlations are no longer in the index; their pairs "
+                    "are left out", n_missing)
+    if not box:
+        raise ConfigError("no correlation pairs match the snippet index")
     log.info("Wrote %s (one row per station)", summary)
 
-    cc = np.array([p["cc"] for p in pairs])
-    log.info("cc over %d pairs at %d stations: median %.3f, 90th pct %.3f, max %.3f; %d pairs "
-             ">= 0.8, %d >= 0.9", len(cc), len(by_sta), np.median(cc), np.percentile(cc, 90),
-             cc.max(), int((cc >= 0.8).sum()), int((cc >= 0.9).sum()))
+    png = out / "cc_distribution.png"
+    _plot_distribution(total, box, np.concatenate(all_sep), np.concatenate(all_cc), png,
+                       "All stations")
+    log.info("Wrote %s (overview of %d stations)", png, len(box))
+    ge = lambda t: int(total[np.searchsorted(CC_EDGES, t - 1e-9):].sum())
+    log.info("cc over %d pairs at %d stations: median %.3f, 90th pct %.3f; %d pairs >= 0.8, "
+             "%d >= 0.9", total.sum(), len(box), _hist_percentile(total, 50),
+             _hist_percentile(total, 90), ge(0.8), ge(0.9))
     return 0

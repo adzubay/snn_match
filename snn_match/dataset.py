@@ -4,7 +4,6 @@ Every event-station window is stored once in ``X``; triplets and validation pair
 integer indices into it.
 """
 
-import csv
 from collections import Counter
 import json
 import logging
@@ -13,7 +12,7 @@ from pathlib import Path
 import numpy as np
 from obspy import UTCDateTime, read
 
-from .cc import cc_dir, read_index
+from .cc import cc_dir, cc_path, iter_cc, read_index
 from .config import ConfigError
 from .preprocess import read_settings
 
@@ -26,29 +25,13 @@ def dataset_path(cfg) -> Path:
     return Path(cfg.dataset) if cfg.dataset else Path(cfg.outdir) / "dataset.h5"
 
 
-def _load_pairs(cfg):
-    path = cc_dir(cfg) / "cc_values.csv"
-    if not path.is_file():
-        raise ConfigError(f"{path} not found (run calculate-cc first)")
-    by_station = {}
-    with open(path, newline="") as fh:
-        for r in csv.DictReader(fh):
-            by_station.setdefault(r["station"], []).append((r["event_1"], r["event_2"],
-                                                            float(r["cc"])))
-    if not by_station:
-        raise ConfigError(f"{path} has no pairs")
-    return by_station
-
-
-def _matrix(pairs):
-    """(events, C) with C[i, j] = cc of the pair (NaN where not computed, 1 on the diagonal)."""
-    events = sorted({e for p in pairs for e in p[:2]})
-    pos = {e: i for i, e in enumerate(events)}
-    C = np.full((len(events), len(events)), np.nan, dtype=np.float32)
-    np.fill_diagonal(C, 1.0)
-    for e1, e2, c in pairs:
-        C[pos[e1], pos[e2]] = C[pos[e2], pos[e1]] = c
-    return events, C
+def _load_matrices(cfg):
+    """{station: (events, C)} with C[i, j] = cc (symmetric, NaN where not computed, 1 on the
+    diagonal), from calculate-cc's cc_matrix.h5."""
+    mats = {s.station: (s.events, s.cc) for s in iter_cc(cc_path(cfg))}
+    if not mats:
+        raise ConfigError(f"{cc_path(cfg)} has no stations")
+    return mats
 
 
 def _mask_overlaps(mats, rows, span):
@@ -179,7 +162,7 @@ def create_dataset(cfg) -> int:
     seed = cfg.seed if cfg.seed is not None else int(np.random.SeedSequence().entropy % 2**31)
     rng = np.random.default_rng(seed)
 
-    mats = {sta: _matrix(p) for sta, p in sorted(_load_pairs(cfg).items())}
+    mats = _load_matrices(cfg)
     graph, n_overlap = _mask_overlaps(mats, rows, proc["pre_pick"] + proc["post_pick"])
     if n_overlap:
         log.info("%d pairs of windows overlap in time (duplicate catalog entries or events in "
@@ -198,14 +181,13 @@ def create_dataset(cfg) -> int:
     def win(sta, ev):
         return windows.setdefault((sta, ev), len(windows))
 
-    triplets, cc_ap, cc_an = [], [], []
+    triplets, cc_ap, cc_an = [], [], []   # lists of arrays, concatenated below
     held = {s: dict(pairs=[], cc=[], label=[], ref_split=[], all_pairs=[], all_cc=[])
             for s in ("dev", "test")}
     n_pos_pairs = n_short = 0
     for sta, (events, C) in mats.items():
         # Every window with correlations is stored, so the reference catalogue is complete.
-        for e in events:
-            win(sta, e)
+        wi = np.array([win(sta, e) for e in events], dtype=np.int32)
         ev_sp = np.array([ev_split[e] for e in events])
         train = ev_sp == "train"
         with np.errstate(invalid="ignore"):
@@ -224,11 +206,10 @@ def create_dataset(cfg) -> int:
                 negs = rng.choice(cand, size=min(cfg.neg_per_pos, cand.size), replace=False)
                 if negs.size < cfg.neg_per_pos:
                     n_short += 1
-                for k in negs:
-                    triplets.append((win(sta, events[a]), win(sta, events[p]),
-                                     win(sta, events[k])))
-                    cc_ap.append(C[a, p])
-                    cc_an.append(C[a, k])
+                triplets.append(np.column_stack([np.full(negs.size, wi[a]),
+                                                 np.full(negs.size, wi[p]), wi[negs]]))
+                cc_ap.append(np.full(negs.size, C[a, p], dtype=np.float32))
+                cc_an.append(C[a, negs].astype(np.float32))
 
         # --- dev / test: each held-out window vs. its high- and low-cc partners -------
         for q in np.nonzero(ev_sp != "train")[0]:
@@ -240,25 +221,32 @@ def create_dataset(cfg) -> int:
             refs_lo = np.nonzero(low[q])[0]
             if refs_lo.size > cfg.neg_per_pos:
                 refs_lo = rng.choice(refs_lo, size=cfg.neg_per_pos, replace=False)
-            for r, label in [(r, 1) for r in refs_hi] + [(r, 0) for r in refs_lo]:
-                h["pairs"].append((win(sta, events[q]), win(sta, events[r])))
-                h["cc"].append(C[q, r])
-                h["label"].append(label)
-                h["ref_split"].append(ev_sp[r])
+            refs = np.concatenate([refs_hi, refs_lo])
+            h["pairs"].append(np.column_stack([np.full(refs.size, wi[q]), wi[refs]]))
+            h["cc"].append(C[q, refs].astype(np.float32))
+            h["label"].append(np.r_[np.ones(refs_hi.size, np.int8),
+                                    np.zeros(refs_lo.size, np.int8)])
+            h["ref_split"].append(ev_sp[refs])
             # The query's cc with every other window at the station, for ranking metrics.
-            for r in np.nonzero(np.isfinite(C[q]))[0]:
-                if r != q:
-                    h["all_pairs"].append((win(sta, events[q]), win(sta, events[r])))
-                    h["all_cc"].append(C[q, r])
+            r = np.nonzero(np.isfinite(C[q]))[0]
+            r = r[r != q]
+            h["all_pairs"].append(np.column_stack([np.full(r.size, wi[q]), wi[r]]))
+            h["all_cc"].append(C[q, r].astype(np.float32))
 
     if not triplets:
         raise RuntimeError(f"no training triplets: no train event pair has cc >= pos_cc "
                            f"({cfg.pos_cc:g}) with a negative (cc < {cfg.neg_cc:g}); lower pos_cc "
                            f"or add events")
-    order = rng.permutation(len(triplets))
-    triplets = np.asarray(triplets, dtype=np.int32)[order]
-    cc_ap = np.asarray(cc_ap, dtype=np.float32)[order]
-    cc_an = np.asarray(cc_an, dtype=np.float32)[order]
+    order = rng.permutation(sum(len(t) for t in triplets))
+    triplets = np.concatenate(triplets).astype(np.int32)[order]
+    cc_ap = np.concatenate(cc_ap)[order]
+    cc_an = np.concatenate(cc_an)[order]
+    empty = dict(pairs=np.empty((0, 2), np.int32), cc=np.empty(0, np.float32),
+                 label=np.empty(0, np.int8), ref_split=np.empty(0, str),
+                 all_pairs=np.empty((0, 2), np.int32), all_cc=np.empty(0, np.float32))
+    for h in held.values():
+        for key in h:
+            h[key] = np.concatenate(h[key]) if h[key] else empty[key]
 
     keys = sorted(windows, key=windows.get)
     split = [ev_split[ev] for _, ev in keys]
@@ -300,12 +288,12 @@ def create_dataset(cfg) -> int:
 
         for name, h in held.items():
             v = f.create_group(name)
-            v["pairs"] = np.asarray(h["pairs"], dtype=np.int32).reshape(-1, 2)
-            v["cc"] = np.asarray(h["cc"], dtype=np.float32)
-            v["label"] = np.asarray(h["label"], dtype=np.int8)
-            v["ref_split"] = np.array(h["ref_split"], dtype=object).astype(str_dt)
-            v["all_pairs"] = np.asarray(h["all_pairs"], dtype=np.int32).reshape(-1, 2)
-            v["all_cc"] = np.asarray(h["all_cc"], dtype=np.float32)
+            v["pairs"] = h["pairs"].astype(np.int32)
+            v["cc"] = h["cc"]
+            v["label"] = h["label"]
+            v["ref_split"] = h["ref_split"].astype(object).astype(str_dt)
+            v["all_pairs"] = h["all_pairs"].astype(np.int32)
+            v["all_cc"] = h["all_cc"]
 
         f.attrs["layout"] = ("X[i] = window i, (time, channel Z N/1 E/2), divided by its peak "
                              "|amplitude| (windows/scale); windows/station gives its NET.STA. "
@@ -341,13 +329,13 @@ def create_dataset(cfg) -> int:
     for name, h in held.items():
         lab, ref = np.asarray(h["label"]), np.asarray(h["ref_split"])
         log.info("%s: %d query windows; %d high-cc pairs (%d with a training window) and %d "
-                 "low-cc pairs", name.capitalize(), len({p[0] for p in h["pairs"]}),
+                 "low-cc pairs", name.capitalize(), len(np.unique(h["pairs"][:, 0])),
                  int((lab == 1).sum()), int(((lab == 1) & (ref == "train")).sum()),
                  int((lab == 0).sum()))
-        if not h["pairs"]:
+        if not len(h["pairs"]):
             log.warning("No %s query has a cc >= pos_cc partner; %s scores will be empty",
                         name, name)
     log.info("Wrote %s: %d unique windows (%d train, %d dev, %d test; %d in triplets) of %d "
              "samples x 3", out, len(keys), n_win["train"], n_win["dev"], n_win["test"],
-             len(set(triplets.ravel())), proc["npts"])
+             len(np.unique(triplets)), proc["npts"])
     return 0

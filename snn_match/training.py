@@ -451,45 +451,62 @@ def _pooled_auc(d_hi, d_lo):
     return n_greater.sum() / (len(d_hi) * len(d_lo))
 
 
-def all_station_pairs(data: StationData, cc_values=None):
+def all_station_pairs(data: StationData, cc_values=None, station=None):
     """(i, j, cc) for every pair of windows at the same loaded station in calculate-cc's
-    cc_values.csv (calculate-cc only correlates within a station).
+    cc_matrix.h5 (calculate-cc only correlates within a station).
 
-    ``cc_values`` defaults to <dataset folder>/cc/cc_values.csv (the dataset's outdir). Pairs whose
+    ``cc_values`` defaults to <dataset folder>/cc/cc_matrix.h5 (the dataset's outdir).
+    ``station`` limits the pairs to one station (all loaded stations by default). Pairs whose
     windows overlap in time are left out, as in create-dataset.
     """
-    import csv
     from pathlib import Path
 
-    path = Path(cc_values) if cc_values else Path(data.path).parent / "cc" / "cc_values.csv"
+    from .cc import CC_FILE, iter_cc
+
+    path = Path(cc_values) if cc_values else Path(data.path).parent / "cc" / CC_FILE
     if not path.is_file():
         raise FileNotFoundError(f"{path} not found; pass cc_values= (calculate-cc output)")
     index = {(st, e): k for k, (st, e) in enumerate(zip(data.window_station, data.event_id))}
-    loaded = set(data.stations)
-    ii, jj, cc = [], [], []
-    with open(path, newline="") as fh:
-        for r in csv.DictReader(fh):
-            if r["station"] not in loaded:
-                continue
-            i = index.get((r["station"], r["event_1"]))
-            j = index.get((r["station"], r["event_2"]))
-            if i is not None and j is not None:
-                ii.append(i)
-                jj.append(j)
-                cc.append(float(r["cc"]))
-    ii, jj = np.array(ii, dtype=np.int64), np.array(jj, dtype=np.int64)
-    cc = np.array(cc, dtype=np.float32)
+    wanted = set(data.stations) if station is None else {station}
     span = data.attrs.get("pre_pick", 0.0) + data.attrs.get("post_pick", 0.0)
-    keep = np.abs(data.p_time[ii] - data.p_time[jj]) >= span
-    return ii[keep], jj[keep], cc[keep]
+    ii, jj, cc = [], [], []
+    for s in iter_cc(path, stations=wanted):
+        idx = np.array([index.get((s.station, e), -1) for e in s.events], dtype=np.int64)
+        ok = np.nonzero(idx >= 0)[0]
+        C = s.cc[np.ix_(ok, ok)]
+        w = idx[ok]
+        for a in range(len(ok) - 1):
+            row = C[a, a + 1:]
+            keep = np.isfinite(row)
+            b = np.nonzero(keep)[0] + a + 1
+            keep_b = np.abs(data.p_time[w[b]] - data.p_time[w[a]]) >= span
+            b = b[keep_b]
+            ii.append(np.full(b.size, w[a], np.int64))
+            jj.append(w[b])
+            cc.append(C[a, b])
+        del s, C
+    if not ii:
+        return np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0, np.float32)
+    return (np.concatenate(ii), np.concatenate(jj),
+            np.concatenate(cc).astype(np.float32))
 
 
-def _pair_distances(emb, i, j):
-    """Squared distances for index pairs, via the Gram matrix (cheap for wide raw vectors)."""
+def _pair_distances(emb, i, j, max_gram=20_000, chunk=1_000_000):
+    """Squared distances for index pairs: via the Gram matrix of the windows involved when
+    there are at most ``max_gram`` of them (cheap for wide raw vectors), else in chunks."""
     e = np.asarray(emb, dtype=np.float32)
-    sq = np.einsum("ij,ij->i", e, e)
-    gram = e @ e.T
-    return np.maximum(sq[i] + sq[j] - 2 * gram[i, j], 0.0)
+    u, inv = np.unique(np.concatenate([i, j]), return_inverse=True)
+    if len(u) <= max_gram:
+        eu = e[u]
+        sq = np.einsum("ij,ij->i", eu, eu)
+        gram = eu @ eu.T
+        a, b = inv[:len(i)], inv[len(i):]
+        return np.maximum(sq[a] + sq[b] - 2 * gram[a, b], 0.0)
+    out = np.empty(len(i), np.float32)
+    for k in range(0, len(i), chunk):
+        diff = e[i[k:k + chunk]] - e[j[k:k + chunk]]
+        out[k:k + chunk] = np.einsum("ij,ij->i", diff, diff)
+    return out
 
 
 # Palette (dataviz reference instance): one-hue blue ramp for density, categorical slots 2-3
@@ -519,7 +536,7 @@ def plot_distance_vs_cc(results: dict, data: StationData, pool="train", style="d
 
     ``points="queries"`` (default): every query-reference pair of ``data``'s held-out split
     (references limited by ``pool``). ``points="all"``: every pair of windows at the station
-    with a cc in calculate-cc's cc_values.csv (see ``all_station_pairs``), training pairs
+    with a cc in calculate-cc's cc_matrix.h5 (see ``all_station_pairs``), training pairs
     included.
 
     ``style="density"`` (default) draws every pair: a 2-D histogram with log-scaled counts, so
@@ -550,7 +567,7 @@ def plot_distance_vs_cc(results: dict, data: StationData, pool="train", style="d
         raise ValueError(f"{station} is not loaded (have: {', '.join(data.stations)})")
 
     if points == "all":
-        q, r, cc = all_station_pairs(data, cc_values)
+        q, r, cc = all_station_pairs(data, cc_values, station)
         seen = (data.split[q] == "train") & (data.split[r] == "train")
         xlabel = "cross-correlation"
     elif points == "queries":

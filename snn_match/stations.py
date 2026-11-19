@@ -1,4 +1,4 @@
-"""fetch-sta / fetch-sta-rand: download station metadata (StationXML)."""
+"""fetch-sta / fetch-sta-rand / remove-sta: download and edit station metadata (StationXML)."""
 
 import logging
 import re
@@ -132,4 +132,128 @@ def fetch_random_stations(cfg) -> int:
     # The net x sta request above can return extra combinations; keep only those chosen.
     _keep_stations(inv, chosen)
     _write_inventory(inv, staxml_path(cfg))
+    return 0
+
+
+def _split_code(pattern: str):
+    """NET.STA.LOC.CHA pattern -> (net, sta, loc, cha); a LOC of "--" means the empty code."""
+    net, sta, loc, cha = pattern.split(".")
+    return net, sta, "" if loc == "--" else loc, cha
+
+
+def _channel_matches(net, sta, cha, patterns) -> bool:
+    from fnmatch import fnmatchcase
+
+    codes = (net.code, sta.code, cha.location_code, cha.code)
+    return any(all(fnmatchcase(c.upper(), p) for c, p in zip(codes, pat)) for pat in patterns)
+
+
+def _station_only_matches(net, sta, patterns) -> bool:
+    """A channel-less station (level: station) matches NET.STA.*.* patterns on NET.STA alone."""
+    from fnmatch import fnmatchcase
+
+    return any(fnmatchcase(net.code.upper(), n) and fnmatchcase(sta.code.upper(), s)
+               and l == "*" and c == "*" for n, s, l, c in patterns)
+
+
+def _match_channels(inv, patterns) -> list:
+    """Unique NET.STA.LOC.CHA codes in ``inv`` matching any of ``patterns`` (fnmatch).
+
+    Channel-less stations are listed as NET.STA (see ``_station_only_matches``).
+    """
+    out = []
+    for net in inv:
+        for sta in net:
+            if not sta.channels:
+                if _station_only_matches(net, sta, patterns):
+                    out.append(f"{net.code}.{sta.code}")
+                continue
+            out += [f"{net.code}.{sta.code}.{cha.location_code or '--'}.{cha.code}"
+                    for cha in sta if _channel_matches(net, sta, cha, patterns)]
+    return list(dict.fromkeys(out))
+
+
+def _drop_channels(inv, patterns) -> None:
+    """Remove, in place, matching channels, then stations left without channels, then empty
+    networks."""
+    for net in inv:
+        kept = []
+        for sta in net.stations:
+            if not sta.channels:
+                if not _station_only_matches(net, sta, patterns):
+                    kept.append(sta)
+                continue
+            sta.channels = [c for c in sta.channels
+                            if not _channel_matches(net, sta, c, patterns)]
+            if sta.selected_number_of_channels is not None:
+                sta.selected_number_of_channels = len(sta.channels)
+            if sta.channels:
+                kept.append(sta)
+        net.stations = kept
+        if net.selected_number_of_stations is not None:
+            net.selected_number_of_stations = len(net.stations)
+    inv.networks = [net for net in inv if net.stations]
+
+
+def remove_stations(cfg) -> int:
+    """remove-sta: interactively drop channels from the StationXML, keeping a _prev.xml copy."""
+    import shutil
+
+    from obspy import read_inventory
+
+    path = staxml_path(cfg)
+    if not path.is_file():
+        log.error("StationXML not found: %s (run fetch-sta first)", path)
+        return 1
+    inv = read_inventory(str(path), format="STATIONXML")
+
+    try:
+        reply = input("Channel(s) to remove as NET.STA.LOC.CHA (wildcards * ? [] allowed, "
+                      "-- for an empty location, comma-separated): ")
+    except EOFError:
+        reply = ""
+    raw = [p.strip().upper() for p in reply.split(",") if p.strip()]
+    if not raw:
+        print("Nothing entered; no changes made.")
+        return 0
+    bad = [p for p in raw if p.count(".") != 3]
+    if bad:
+        log.error("Codes must look like NET.STA.LOC.CHA (e.g. CI.PAS.--.HHZ, CI.PAS.*.HH?, "
+                  "CI.PAS.*.*): %s", ", ".join(bad))
+        return 2
+    patterns = [_split_code(p) for p in raw]
+
+    matches = _match_channels(inv, patterns)
+    if not matches:
+        print(f"No channels in {path} match {', '.join(raw)}; no changes made.")
+        return 0
+
+    print(f"{len(matches)} channel(s) match:")
+    for code in matches:
+        print(f"  {code}")
+    try:
+        confirm = input(f"Remove them from {path}? [y/N] ").strip().lower()
+    except EOFError:
+        confirm = ""
+    if confirm not in ("y", "yes"):
+        print("Aborted; no changes made.")
+        return 0
+
+    stations_before = {(n.code, s.code) for n in inv for s in n}
+    nets_before = {net.code for net in inv}
+    _drop_channels(inv, patterns)
+    stations_after = {(n.code, s.code) for n in inv for s in n}
+    emptied_sta = sorted(f"{a}.{b}" for a, b in stations_before - stations_after)
+    emptied_net = sorted(nets_before - {net.code for net in inv})
+
+    prev = path.with_name(f"{path.stem}_prev.xml")
+    shutil.copy2(path, prev)
+    inv.write(str(path), format="STATIONXML")
+
+    log.info("Removed %d channel code(s) from %s; previous version saved to %s",
+             len(matches), path, prev)
+    if emptied_sta:
+        log.info("Dropped now-empty station(s): %s", ", ".join(emptied_sta))
+    if emptied_net:
+        log.info("Dropped now-empty network(s): %s", ", ".join(emptied_net))
     return 0

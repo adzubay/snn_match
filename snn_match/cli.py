@@ -45,6 +45,9 @@ COMMANDS = {
     "fetch-sta-rand": ("Download metadata for N random stations among those the YAML config "
                        "selects (prompts for N).",
                        "stations:fetch_random_stations"),
+    "remove-sta": ("Interactively remove channels (NET.STA.LOC.CHA, wildcards allowed) from the "
+                   "StationXML; the old file is kept as <name>_prev.xml.",
+                   "stations:remove_stations"),
     "fetch-cat": ("Download an event catalog described by a YAML config (QuakeML + CSV; "
                   "picks with include_picks: true), in cat_chunk-day requests.",
                   "catalog:fetch_catalog"),
@@ -64,8 +67,12 @@ COMMANDS = {
     "report-cat": ("Map the downloaded events and plot magnitude vs. time; with a QuakeML catalog "
                    "with picks, also S-P times per station and vs. distance.",
                    "reports:report_catalog"),
+    "report-wf": ("Plot data availability of the continuous waveforms under wfdir (one row per "
+                  "channel, with % coverage) and write it as a CSV.",
+                  "reports:report_waveforms"),
     "calculate-cc": ("Cross-correlate the fetch-wf-events snippets of every pair of events at "
-                     "each station (eqcorrscan, 3-component) and save the values.",
+                     "each station (3-component, eqcorrscan-equivalent) and save them as one "
+                     "matrix per station.",
                      "cc:calculate_cc"),
     "report-cc": ("Plot the distribution of calculate-cc correlations and the waveforms of the "
                   "highest- and lowest-correlation event pairs.",
@@ -123,17 +130,24 @@ data      The snippets as processed by fetch-wf-events (band, rate and window fr
 window    [P - cc_pre, P + cc_post] (defaults: pre_pick - cc_max_shift and
           post_pick - cc_max_shift, i.e. the whole snippet) of the second event is
           slid across the first event's window +- `cc_max_shift` s (default 0.5).
-value     eqcorrscan cross_chan_correlation: the normalised correlation of each
-          channel (Z, N/1, E/2 matched by code) at the best lag, averaged over the
-          channels. One lag for all channels, or one per channel with
-          `cc_individual_shifts: true`. Range -1 to 1.
-speed     eqcorrscan's FFTW correlation, one call per event against all later
-          events at the station, on `jobs` threads (default min(4, CPUs)).
-output    <outdir>/cc/cc_values.csv: station, event_1, event_2 (event_1 earlier),
-          cc, shift_s (median lag over channels) and shifts_s (per channel E;N;Z, with
-          cc_individual_shifts). Moving event 2's trace by shift_s lines it up with
-          event 1's. <outdir>/cc/cc_params.json records the settings. Both are
-          overwritten on each run.
+value     Same as eqcorrscan's cross_chan_correlation: the normalised correlation
+          of each channel (matched by location + channel code) at the best lag,
+          averaged over the shared channels. One lag for all channels, or one per
+          channel with `cc_individual_shifts: true`. Range -1 to 1; NaN if the two
+          snippets share no channel.
+speed     One matrix product per lag for a block of events against all later
+          events at the station (numpy BLAS, all cores); a 7,000-event station
+          (24M pairs) takes about 20 s.
+output    <outdir>/cc/cc_matrix.h5, one group per station (NET.STA):
+            event_id[N]  usable snippets in origin-time order
+            cc[N, N]     float16; cc[i, j] for i < j (upper triangle), lower
+                         triangle and diagonal 0 (snn_match.cc.load_cc fills in
+                         the symmetric matrix)
+            shift[N, N]  lag in samples (shifts[N, N, C] per channel with
+                         cc_individual_shifts); moving event j by shift / sr s
+                         lines it up with event i (i earlier)
+          <outdir>/cc/cc_params.json records the settings. Both are overwritten on
+          each run.
 
 required: processed snippets (fetch-wf-events) and their index
 """
@@ -143,21 +157,22 @@ input     <outdir>/cc/ from calculate-cc and <outdir>/event_waveforms.csv.
 output    <outdir>/reports/
             cc_distribution.png   overview: histogram of all pair correlations
                                   (median, 90th and 99th percentiles), per-station
-                                  box plots, and cc vs. hypocentre separation
+                                  box plots and cc vs. hypocentre separation
+                                  (both on 50,000 random pairs per station)
             cc_stations.csv       one row per station: pairs, events, median,
                                   90th percentile and max cc, pairs >= 0.8 / 0.9
             cc/<NET.STA>/         one report per station (pairs are always within
                                   one station):
               cc_distribution.png   that station's histogram and cc vs. separation
-              cc_examples_high.png  its 4 highest-cc pairs (distinct event pairs)
-              cc_examples_low.png   its 4 lowest-cc pairs (distinct event pairs)
+              cc_examples_high.png  its 4 highest-cc pairs
+              cc_examples_low.png   its 4 lowest-cc pairs
           Example pairs are re-processed with the settings in cc_params.json, cut to
           the correlation window, normalised, and overlaid (event 2 moved by its lag)
           on Z, N/1 and E/2.
 """
 
 CREATE_DATASET_EPILOG = """\
-input     <outdir>/cc/cc_values.csv (calculate-cc), <outdir>/event_waveforms.csv and
+input     <outdir>/cc/cc_matrix.h5 (calculate-cc), <outdir>/event_waveforms.csv and
           the processed snippets.
 split     Three groups of events; every window of an event is in its event's group.
             test   every event at or after `test_after` (a time split), else
@@ -279,6 +294,10 @@ def fetch_sta_rand(argv=None) -> int:
     return _command("fetch-sta-rand", argv)
 
 
+def remove_sta(argv=None) -> int:
+    return _command("remove-sta", argv)
+
+
 def fetch_wf(argv=None) -> int:
     return _command("fetch-wf", argv)
 
@@ -309,6 +328,10 @@ def report_sta(argv=None) -> int:
 
 def report_cat(argv=None) -> int:
     return _command("report-cat", argv)
+
+
+def report_wf(argv=None) -> int:
+    return _command("report-wf", argv)
 
 
 def filter_cat(argv=None) -> int:
