@@ -264,9 +264,16 @@ def triplet_dataset(X, triplets, batch_size, shuffle=False, seed=0):
     import tensorflow as tf
 
     Xt = tf.constant(X)
-    ds = tf.data.Dataset.from_tensor_slices(triplets.astype(np.int32))
+    T = tf.constant(triplets.astype(np.int32))
     if shuffle:
-        ds = ds.shuffle(len(triplets), seed=seed, reshuffle_each_iteration=True)
+        # Permute the whole index array in one op per epoch (a fresh seed each iteration),
+        # instead of ds.shuffle(len(triplets)), which fills a ~1M-element buffer one element
+        # at a time at the start of every epoch.
+        ds = tf.data.Dataset.random(seed=seed, rerandomize_each_iteration=True).take(1)
+        ds = ds.flat_map(lambda s: tf.data.Dataset.from_tensor_slices(
+            tf.random.experimental.stateless_shuffle(T, seed=tf.stack([s, 0]))))
+    else:
+        ds = tf.data.Dataset.from_tensor_slices(T)
     ds = ds.batch(batch_size)
     ds = ds.map(lambda t: (tf.gather(Xt, t[:, 0]), tf.gather(Xt, t[:, 1]), tf.gather(Xt, t[:, 2])),
                 num_parallel_calls=tf.data.AUTOTUNE)
@@ -303,6 +310,34 @@ def _ndcg(gains_in_rank_order, ideal_gains, k):
     return dcg / idcg if idcg > 0 else np.nan
 
 
+_GROUPS = {}  # id(query_pairs) -> (weakref to it, grouping): reused by repeated query_table calls
+
+
+def _group_by_query(pairs):
+    """(queries, starts, counts, order) of ``pairs`` grouped by query: the pairs of queries[i]
+    are rows order[starts[i]:starts[i] + counts[i]] (order None: pairs already sorted by query,
+    as subsample_by_cc returns them). Cached per array, so random_baseline's draws and
+    station_breakdown's stations don't regroup millions of pairs every time."""
+    import weakref
+
+    hit = _GROUPS.get(id(pairs))
+    if hit is not None and hit[0]() is pairs:
+        return hit[1]
+    qcol = pairs[:, 0]
+    order = (None if len(qcol) < 2 or np.all(qcol[1:] >= qcol[:-1])
+             else np.argsort(qcol, kind="stable"))
+    queries, starts, counts = np.unique(qcol if order is None else qcol[order],
+                                        return_index=True, return_counts=True)
+    out = (queries, starts, counts, order)
+    for k in [k for k, (ref, _) in _GROUPS.items() if ref() is None]:
+        del _GROUPS[k]  # arrays that no longer exist
+    try:
+        _GROUPS[id(pairs)] = (weakref.ref(pairs), out)
+    except TypeError:  # a view type that can't be weak-referenced: just don't cache
+        pass
+    return out
+
+
 def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None,
                 rank=None, station=None) -> list:
     """Per-query retrieval scores.
@@ -326,11 +361,12 @@ def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None
     pos_cc = data.attrs.get("pos_cc", 0.8) if pos_cc is None else pos_cc
     neg_cc = data.attrs.get("neg_cc", 0.5)
     rows = []
-    queries = data.queries
+    queries, starts, counts, by_q = _group_by_query(data.query_pairs)
     if station is not None:
-        queries = queries[data.window_station[queries] == station]
-    for q in queries:
-        sel = data.query_pairs[:, 0] == q
+        m = data.window_station[queries] == station
+        queries, starts, counts = queries[m], starts[m], counts[m]
+    for q, s0, n in zip(queries, starts, counts):
+        sel = slice(s0, s0 + n) if by_q is None else by_q[s0:s0 + n]
         refs, cc = data.query_pairs[sel, 1], data.query_cc[sel]
         if pool == "train":
             m = data.split[refs] == "train"
@@ -361,6 +397,76 @@ def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None
     return rows
 
 
+def subsample_by_cc(data: StationData, bin_width: float = 0.05, per_bin: int = 50,
+                    pool: str = "train", seed: int = 0, verbose: bool = True) -> StationData:
+    """The same data with each query's references cut down to at most ``per_bin`` per cc bin.
+
+    For every held-out query, its references at its own station (training windows only for
+    ``pool="train"``, any split for ``"all"``) are grouped into cc bins of width ``bin_width``
+    ([0, 0.05), [0.05, 0.1), ...; negative cc too) and up to ``per_bin`` of each bin are kept,
+    chosen at random (``seed``). Ranking a few hundred stratified references per query instead
+    of the whole catalogue makes query_table / random_baseline / station_breakdown /
+    plot_distance_vs_cc fast, while keeping every part of the cc range, above all the rare
+    high-cc partners, represented.
+
+    When a query has fewer than ``per_bin`` references in a bin, all of them are kept, and one
+    warning lists, per bin, how many queries were short and how many pairs they had.
+
+    The scores are then relative to this sample, not the full catalogue: low-cc references are
+    under-sampled, so e.g. ``best_rank`` is a rank among ~``per_bin`` x (number of bins)
+    references. Compare methods only on the same subsample (same arguments).
+    """
+    import warnings
+
+    pairs, cc = data.query_pairs, data.query_cc
+    if pool == "train":
+        m = data.split[pairs[:, 1]] == "train"
+        pairs, cc = pairs[m], cc[m]
+    elif pool != "all":
+        raise ValueError("pool must be 'train' or 'all'")
+    if per_bin is None or not len(cc):
+        return replace(data, query_pairs=pairs, query_cc=cc)
+
+    b = np.floor(cc / bin_width).astype(np.int64)
+    # sort by (query, bin) with a random number in the low 32 bits: within each (query, bin)
+    # group the order is random, so its first per_bin pairs are a random sample of it
+    b0, nb = b.min(), b.max() - b.min() + 1
+    key = (pairs[:, 0].astype(np.int64) * nb + (b - b0)) << 32
+    key |= np.random.default_rng(seed).integers(0, 2 ** 32, len(cc), dtype=np.int64)
+    order = np.argsort(key)
+    del key
+    q_s, b_s = pairs[order, 0], b[order]
+    first = np.r_[True, (q_s[1:] != q_s[:-1]) | (b_s[1:] != b_s[:-1])]
+    starts = np.flatnonzero(first)
+    sizes = np.diff(np.r_[starts, len(order)])
+    pos = np.arange(len(order)) - np.repeat(starts, sizes)
+    keep = order[pos < per_bin]   # still sorted by query
+
+    # shortfall per bin, counting queries with no pair in a bin as having 0
+    g_q, g_b = q_s[starts], b_s[starts]
+    uq, qi = np.unique(g_q, return_inverse=True)
+    bins = np.arange(g_b.min(), g_b.max() + 1)
+    avail = np.zeros((len(uq), len(bins)), np.int64)
+    avail[qi, g_b - bins[0]] = sizes
+    short = []
+    for j, bj in enumerate(bins):
+        a = avail[:, j]
+        n_short = int((a < per_bin).sum())
+        if n_short:
+            s = a[a < per_bin]
+            short.append(f"  cc [{bj * bin_width:+.2f}, {(bj + 1) * bin_width:+.2f}): "
+                         f"{n_short} of {len(uq)} queries have fewer than {per_bin} pairs "
+                         f"(available: min {s.min()}, median {np.median(s):g}, max {s.max()})")
+    if short:
+        warnings.warn(f"subsample_by_cc ({data.eval_split}, pool={pool}): not enough pairs in "
+                      f"some cc bins; using every available pair there:\n" + "\n".join(short),
+                      stacklevel=2)
+    if verbose:
+        print(f"{data.eval_split} pool={pool}: kept {len(keep):,} of {len(cc):,} query-reference "
+              f"pairs ({len(uq)} queries, up to {per_bin} per {bin_width:g}-wide cc bin)")
+    return replace(data, query_pairs=pairs[keep], query_cc=cc[keep])
+
+
 def summarize(rows, ks=(1, 5, 10)) -> dict:
     if not rows:
         return {}
@@ -373,17 +479,27 @@ def summarize(rows, ks=(1, 5, 10)) -> dict:
     return out
 
 
-def random_baseline(data, pool="train", ks=(1, 5, 10), n_draws=200, seed=0,
-                    station=None) -> dict:
-    """Average scores of a random ranking (what an encoder that learned nothing would get)."""
+def random_baseline(data, pool="train", ks=(1, 5, 10), n_draws=None, seed=0,
+                    station=None, target=10_000) -> dict:
+    """Average scores of a random ranking (what an encoder that learned nothing would get).
+
+    ``n_draws`` random rankings of every query; None picks enough draws for about ``target``
+    query rankings in all (5 to 200 draws), since the average is over queries and draws alike:
+    a few draws suffice with thousands of queries, a single station's few dozen need more."""
     rng = np.random.default_rng(seed)
-    draws = [summarize(query_table(None, data, pool, ks, rank=lambda q, r: rng.permutation(r),
-                                   station=station), ks) for _ in range(n_draws)]
+    rand = lambda q, r: rng.permutation(r)
+    first = summarize(query_table(None, data, pool, ks, rank=rand, station=station), ks)
+    if not first:
+        return {}
+    if n_draws is None:
+        n_draws = int(np.clip(np.ceil(target / first["queries"]), 5, 200))
+    draws = [first] + [summarize(query_table(None, data, pool, ks, rank=rand, station=station),
+                                 ks) for _ in range(n_draws - 1)]
     return {k: float(np.mean([d[k] for d in draws])) for k in draws[0]}
 
 
 def station_breakdown(embeddings: dict, data: StationData, pool="train", ks=(1, 5, 10),
-                      metric=None, seed=0, n_draws=50) -> dict:
+                      metric=None, seed=0, n_draws=None) -> dict:
     """Print one row per station: its scored queries and ``metric`` (default ndcg@max(ks)) for
     each encoding in ``embeddings`` ({name: emb}) and for a random ranking.
 
@@ -402,7 +518,8 @@ def station_breakdown(embeddings: dict, data: StationData, pool="train", ks=(1, 
         res = {name: summarize([r for r in rr if r["station"] == sta], ks)
                for name, rr in rows.items()}
         n_q = next(iter(res.values()), {}).get("queries", 0) if res else 0
-        res["random"] = (random_baseline(data, pool, ks, n_draws, seed, station=sta)
+        # fewer random rankings per station than overall: ~3000 per station is enough there
+        res["random"] = (random_baseline(data, pool, ks, n_draws, seed, station=sta, target=3000)
                          if n_q else {})
         out[sta] = res
         print(f"{sta:<{width}}{n_q:>8}" + "".join(f"{res[n].get(metric, np.nan):>{c}.3f}"
@@ -745,17 +862,25 @@ def save_encoder(encoder, path, data: StationData, settings: dict = None, histor
     """Save the encoder (.keras) plus <path>.json: stations, dataset, input shape, settings, the
     per-epoch training history (for load_history / plot_history) and the events it was trained
     on (used by load_encoder to detect dev/test leakage)."""
-    import json
     from pathlib import Path
-
-    from obspy import UTCDateTime
 
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     encoder.save(path)
+    write_encoder_meta(path, data, encoder.input_shape[1:], encoder.output_shape[-1],
+                       settings, history)
+
+
+def write_encoder_meta(path, data: StationData, input_shape, emb_dim, settings: dict = None,
+                       history=None) -> None:
+    """Write <path>.json next to a saved encoder (any framework): see save_encoder."""
+    import json
+
+    from obspy import UTCDateTime
+
     train_events = sorted(set(data.event_id[np.unique(data.triplets)]))
     meta = dict(station=data.station, stations=list(data.stations), dataset=str(data.path),
                 created=str(UTCDateTime()),
-                input_shape=list(encoder.input_shape[1:]), emb_dim=int(encoder.output_shape[-1]),
+                input_shape=list(input_shape), emb_dim=int(emb_dim),
                 settings=settings or {},
                 split={k: data.attrs.get(k) for k in ("seed", "pos_cc", "neg_cc", "val_fraction",
                                                       "test_fraction", "test_after")},
@@ -782,9 +907,6 @@ def load_encoder(path, data: StationData, input_shape):
     changed). Warns if some loaded stations were not in its training data, or if it was trained
     on events that are dev/test events here: its scores on those events would then be inflated.
     """
-    import json
-    import warnings
-
     import tensorflow as tf
 
     encoder = tf.keras.models.load_model(path, compile=False)
@@ -792,6 +914,16 @@ def load_encoder(path, data: StationData, input_shape):
     if have != tuple(input_shape):
         raise ValueError(f"{path} takes input {have} but this dataset/notebook needs "
                          f"{tuple(input_shape)} (window length or MAX_SHIFT_S differ)")
+    check_encoder_meta(path, data)
+    return encoder
+
+
+def check_encoder_meta(path, data: StationData) -> None:
+    """Print a saved encoder's <path>.json summary and warn about station or dev/test leakage
+    (any framework): see load_encoder."""
+    import json
+    import warnings
+
     meta = {}
     mp = _meta_path(path)
     if mp.is_file():
@@ -819,4 +951,3 @@ def load_encoder(path, data: StationData, input_shape):
     else:
         warnings.warn(f"{mp} not found: cannot check which events this encoder was trained on")
         print(f"loaded {path}")
-    return encoder
