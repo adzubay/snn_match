@@ -440,7 +440,7 @@ def _group_by_query(pairs):
 
 
 def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None,
-                rank=None, station=None) -> list:
+                rank=None, station=None, recall="pos_cc") -> list:
     """Per-query retrieval scores.
 
     For each held-out query, references are the other windows at the query's own station
@@ -450,7 +450,10 @@ def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None
 
     - ndcg@k: graded by cc (gain = max(cc, 0)); 1 when the k nearest references are the k with
       the highest cc, in that order.
-    - recall@k: share of the references with cc >= pos_cc found among the k nearest.
+    - recall@k, ``recall="pos_cc"``: share of the references with cc >= pos_cc found among the
+      k nearest. ``recall="top_cc"``: share of the k highest-cc references that are among the k
+      nearest (no threshold; references tied with the k-th highest cc all count as top-k, at
+      most k hits; k is capped at the number of references).
     - best_rank: distance rank of the reference with the highest cc (1 = it is the nearest).
     - nn_cc / best_cc: cc of the nearest reference vs. the highest cc available.
     - auc: probability that a reference with cc >= pos_cc is nearer than one with cc < neg_cc
@@ -459,6 +462,8 @@ def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None
     ``rank`` overrides the ordering: a function (query, refs) -> refs in rank order (used for
     the random baseline). ``station`` limits the queries to one NET.STA.
     """
+    if recall not in ("pos_cc", "top_cc"):
+        raise ValueError(f"recall must be 'pos_cc' or 'top_cc', not {recall!r}")
     pos_cc = data.attrs.get("pos_cc", 0.8) if pos_cc is None else pos_cc
     neg_cc = data.attrs.get("neg_cc", 0.5)
     rows = []
@@ -492,8 +497,14 @@ def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None
                    best_rank=int(np.flatnonzero(order == best)[0]) + 1, auc=auc)
         for k in ks:
             row[f"ndcg@{k}"] = _ndcg(gains[order], gains, k)
-            # share of the highly correlated references that are among the k nearest
-            row[f"recall@{k}"] = float(np.isin(np.flatnonzero(cc >= pos_cc), order[:k]).mean())
+            if recall == "top_cc":
+                # share of the k highest-cc references that are among the k nearest
+                kk = min(k, len(cc))
+                kth = np.partition(cc, len(cc) - kk)[len(cc) - kk]   # k-th highest cc
+                row[f"recall@{k}"] = min(kk, int((cc[order[:kk]] >= kth).sum())) / kk
+            else:
+                # share of the highly correlated references that are among the k nearest
+                row[f"recall@{k}"] = float(np.isin(np.flatnonzero(cc >= pos_cc), order[:k]).mean())
         rows.append(row)
     return rows
 
@@ -564,6 +575,11 @@ def subsample_by_cc(data: StationData, bin_width: float = 0.05, per_bin: int = 5
     sizes = np.diff(np.r_[starts, len(order)])
     pos = np.arange(len(order)) - np.repeat(starts, sizes)
     keep = order[pos < per_bin]   # still sorted by query
+    # always keep each query's highest-cc reference, so a query that passed min_pos_cc still
+    # has its partner above it (a crowded bin's random sample could otherwise drop it)
+    by_cc = np.lexsort((cc, pairs[:, 0]))                    # by query, then cc ascending
+    last = np.r_[pairs[by_cc[1:], 0] != pairs[by_cc[:-1], 0], True]
+    keep = np.union1d(keep, by_cc[last])                     # + each query's highest-cc pair
 
     # shortfall per bin, counting queries with no pair in a bin as having 0
     g_q, g_b = q_s[starts], b_s[starts]
@@ -591,19 +607,24 @@ def subsample_by_cc(data: StationData, bin_width: float = 0.05, per_bin: int = 5
 
 
 def summarize(rows, ks=(1, 5, 10)) -> dict:
+    """Mean of each score over the queries where it is defined, and under "n <score>" the
+    number of those queries (AUC, for one, needs a reference below neg_cc as well)."""
     if not rows:
         return {}
     out = {"queries": len(rows)}
-    for k in ks:
-        out[f"ndcg@{k}"] = float(np.nanmean([r[f"ndcg@{k}"] for r in rows]))
-        out[f"recall@{k}"] = float(np.mean([r[f"recall@{k}"] for r in rows]))
-    out["auc"] = float(np.nanmean([r["auc"] for r in rows]))
+    n = {}
+    for key in [f"{m}@{k}" for k in ks for m in ("ndcg", "recall")] + ["auc"]:
+        v = np.array([r[key] for r in rows], dtype=float)
+        n[key] = int(np.isfinite(v).sum())
+        out[key] = float(np.nanmean(v)) if n[key] else np.nan
     out["median best_rank"] = float(np.median([r["best_rank"] for r in rows]))
+    n["median best_rank"] = len(rows)
+    out.update({f"n {key}": c for key, c in n.items()})
     return out
 
 
 def random_baseline(data, pool="train", ks=(1, 5, 10), n_draws=None, seed=0,
-                    station=None, target=10_000) -> dict:
+                    station=None, target=10_000, recall="pos_cc") -> dict:
     """Average scores of a random ranking (what an encoder that learned nothing would get).
 
     ``n_draws`` random rankings of every query; None picks enough draws for about ``target``
@@ -611,18 +632,20 @@ def random_baseline(data, pool="train", ks=(1, 5, 10), n_draws=None, seed=0,
     a few draws suffice with thousands of queries, a single station's few dozen need more."""
     rng = np.random.default_rng(seed)
     rand = lambda q, r: rng.permutation(r)
-    first = summarize(query_table(None, data, pool, ks, rank=rand, station=station), ks)
+    first = summarize(query_table(None, data, pool, ks, rank=rand, station=station, recall=recall), ks)
     if not first:
         return {}
     if n_draws is None:
         n_draws = int(np.clip(np.ceil(target / first["queries"]), 5, 200))
-    draws = [first] + [summarize(query_table(None, data, pool, ks, rank=rand, station=station),
+    draws = [first] + [summarize(query_table(None, data, pool, ks, rank=rand, station=station, recall=recall),
                                  ks) for _ in range(n_draws - 1)]
-    return {k: float(np.mean([d[k] for d in draws])) for k in draws[0]}
+    # query counts are the same in every draw (they depend on the cc values, not the ranking)
+    return {k: first[k] if k == "queries" or k.startswith("n ") else
+            float(np.mean([d[k] for d in draws])) for k in draws[0]}
 
 
 def station_breakdown(embeddings: dict, data: StationData, pool="train", ks=(1, 5, 10),
-                      metric=None, seed=0, n_draws=None) -> dict:
+                      metric=None, seed=0, n_draws=None, recall="pos_cc") -> dict:
     """Print one row per station: its scored queries and ``metric`` (default ndcg@max(ks)) for
     each encoding in ``embeddings`` ({name: emb}) and for a random ranking.
 
@@ -630,7 +653,7 @@ def station_breakdown(embeddings: dict, data: StationData, pool="train", ks=(1, 
     station's retrieval quality. Returns {station: {method: summary}}.
     """
     metric = metric or f"ndcg@{ks[-1]}"
-    rows = {name: query_table(e, data, pool, ks) for name, e in embeddings.items()}
+    rows = {name: query_table(e, data, pool, ks, recall=recall) for name, e in embeddings.items()}
     names = list(embeddings) + ["random"]
     width = max([len(s) for s in data.stations] + [7]) + 2
     cols = [max(9, len(n) + 2) for n in names]
@@ -640,9 +663,11 @@ def station_breakdown(embeddings: dict, data: StationData, pool="train", ks=(1, 
     for sta in data.stations:
         res = {name: summarize([r for r in rr if r["station"] == sta], ks)
                for name, rr in rows.items()}
-        n_q = next(iter(res.values()), {}).get("queries", 0) if res else 0
+        first = next(iter(res.values()), {}) if res else {}
+        n_q = first.get(f"n {metric}", first.get("queries", 0))   # queries behind ``metric``
         # fewer random rankings per station than overall: ~3000 per station is enough there
-        res["random"] = (random_baseline(data, pool, ks, n_draws, seed, station=sta, target=3000)
+        res["random"] = (random_baseline(data, pool, ks, n_draws, seed, station=sta, target=3000,
+                                         recall=recall)
                          if n_q else {})
         out[sta] = res
         print(f"{sta:<{width}}{n_q:>8}" + "".join(f"{res[n].get(metric, np.nan):>{c}.3f}"
@@ -651,14 +676,24 @@ def station_breakdown(embeddings: dict, data: StationData, pool="train", ks=(1, 
 
 
 def compare_table(results: dict):
-    """Print {method: summarize(...)} side by side."""
-    keys = [k for k in next(iter(results.values())) if k != "queries"]
-    width = max(len(m) for m in results) + 2
+    """Print {method: summarize(...)} side by side, then the number of queries behind each
+    score: one "queries used" row when every method used the same ones, else one per method."""
+    first = next(iter(results.values()))
+    keys = [k for k in first if k != "queries" and not k.startswith("n ")]
+    width = max([len(m) for m in results] + [len("queries used")]) + 2
     cols = [max(9, len(k) + 2) for k in keys]
     print(f"{'':<{width}}" + "".join(f"{k:>{c}}" for k, c in zip(keys, cols)))
     for m, s in results.items():
         fmt = lambda k, c: (f"{s.get(k, np.nan):>{c}.1f}" if "rank" in k else f"{s.get(k, np.nan):>{c}.3f}")
         print(f"{m:<{width}}" + "".join(fmt(k, c) for k, c in zip(keys, cols)))
+    counts = {m: tuple(s.get(f"n {k}", s.get("queries")) for k in keys) for m, s in results.items()}
+    cnt = lambda v, c: f"{'-' if v is None else v:>{c}}"
+    if len(set(counts.values())) == 1:
+        print(f"{'queries used':<{width}}" + "".join(cnt(v, c) for v, c in
+                                                     zip(next(iter(counts.values())), cols)))
+    else:
+        for m, vals in counts.items():
+            print(f"{'n ' + m:<{width}}" + "".join(cnt(v, c) for v, c in zip(vals, cols)))
 
 
 # ---------------------------------------------------------------------------
@@ -965,6 +1000,50 @@ def show_query(emb, data: StationData, query: int, n=5, pool="train", label=""):
     hits = sum(r["cc_rank"] <= n for r in table[:n])
     print(f"{hits} of the {n} nearest are among the {n} highest-cc references")
     plot_neighbours(emb, data, query, n, pool)
+
+
+def recall_example(emb, data: StationData, query: int, k: int = 10, pool="train",
+                   pos_cc=None) -> dict:
+    """Show what recall@k measures for one query: its ``k`` nearest references (by squared
+    distance) with their cc, next to its ``k`` highest-cc references with their distance.
+
+    ``*`` marks a reference that is in both lists. Then both recall@k versions of query_table:
+    "top_cc" (share of the k highest-cc references among the k nearest; references tied with
+    the k-th highest cc count as top-k) and "pos_cc" (share of the partners with
+    cc >= pos_cc among the k nearest). Pass the same ``data`` as to query_table (e.g. the
+    subsampled dev set) to get the same numbers as its table. Returns both recalls.
+    """
+    refs, cc, d, dist_rank, cc_rank = _ranked_refs(emb, data, query, pool)
+    if len(refs) < 2:
+        raise ValueError(f"query {query} has fewer than 2 references in pool {pool!r}")
+    pos_cc = data.attrs.get("pos_cc", 0.8) if pos_cc is None else pos_cc
+    kk = min(k, len(refs))
+    near = np.argsort(d, kind="stable")[:kk]
+    top = np.argsort(-cc, kind="stable")[:kk]
+    kth = cc[top[-1]]                       # k-th highest cc: anything at or above it is top-k
+    in_top = cc >= kth
+    hits_top = min(kk, int(in_top[near].sum()))
+    n_pos = int((cc >= pos_cc).sum())
+    hits_pos = int((cc[near] >= pos_cc).sum())
+
+    print(f"{data.window_station[query]}: {data.eval_split} event {data.event_id[query]} "
+          f"(M{data.magnitude[query]:.2f}), {len(refs)} references at that station "
+          f"(pool = {pool})")
+    head = f"{'dist rank':>9} {'sq dist':>8} {'cc':>6} {'cc rank':>8}"
+    print(f"  {'the ' + str(kk) + ' nearest':<34}  |  {'the ' + str(kk) + ' highest cc':<34}")
+    print(f"  {head}  |  {'cc rank':>8} {'cc':>6} {'sq dist':>8} {'dist rank':>9}")
+    for a, b in zip(near, top):
+        ma = "*" if in_top[a] else " "
+        mb = "*" if dist_rank[b] <= kk else " "
+        print(f"{ma} {dist_rank[a]:>9} {d[a]:>8.3f} {cc[a]:>6.2f} {cc_rank[a]:>8}  |"
+              f"{mb} {cc_rank[b]:>8} {cc[b]:>6.2f} {d[b]:>8.3f} {dist_rank[b]:>9}")
+    print(f"* = in both lists (left: cc >= {kth:.2f}, the cc at rank {kk}; right: among the "
+          f"{kk} nearest)")
+    r_top = hits_top / kk
+    r_pos = hits_pos / n_pos if n_pos else np.nan
+    print(f"recall@{k} top_cc = {hits_top}/{kk} = {r_top:.2f} | recall@{k} pos_cc = "
+          f"{hits_pos}/{n_pos} partners with cc >= {pos_cc:g} = {r_pos:.2f}")
+    return {"top_cc": r_top, "pos_cc": r_pos}
 
 
 # ---------------------------------------------------------------------------
