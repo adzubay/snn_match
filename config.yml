@@ -55,8 +55,8 @@ cc_individual_shifts: false   # true: each channel finds its own lag
 
 # Triplet dataset (create-dataset)
 dataset: "output/dataset.h5"
-pos_cc: 0.8               # anchor-positive: cc >= pos_cc
-neg_cc: 0.5               # negative: cc < neg_cc with both anchor and positive
+pos_cc: 0.9               # anchor-positive: cc >= pos_cc
+neg_cc: 0.3               # negative: cc < neg_cc with both anchor and positive
 neg_per_pos: 10           # negatives per (anchor, positive) ordering
 val_fraction: 0.2         # dev: fraction of events (with a positive pair) held out to compare settings
 # test_after: "2019-07-22T00:00:00"  # test: every event from this time on (train on the past, test later)

@@ -51,29 +51,37 @@ def random_crop(x, max_shift: int, training: bool, generator=None):
     return torch.gather(x, 1, idx[:, :, None].expand(-1, -1, x.shape[2]))
 
 
-def triplet_batches(Xd, triplets, batch_size, shuffle=False, generator=None):
+def triplet_batches(Xd, triplets, batch_size, shuffle=False, generator=None, margins=None):
     """Yield [3B, npts, 3] batches (anchors, then positives, then negatives) gathered from the
     device-resident Xd. ``triplets`` is a device int64 tensor [n, 3]; with ``shuffle`` it is
-    permuted afresh on every call (one call per epoch). The last batch may be smaller."""
+    permuted afresh on every call (one call per epoch). The last batch may be smaller.
+    With ``margins`` (a device tensor [n], one per triplet) it yields (batch, margins[B])."""
     n = len(triplets)
     order = (torch.randperm(n, generator=generator).to(triplets.device) if shuffle
              else torch.arange(n, device=triplets.device))
     for i in range(0, n, batch_size):
-        t = triplets[order[i:i + batch_size]]
-        yield Xd[t.T.reshape(-1)]
+        rows = order[i:i + batch_size]
+        xb = Xd[triplets[rows].T.reshape(-1)]
+        yield xb if margins is None else (xb, margins[rows])
 
 
-def _run_epoch(encoder, loss_fn, Xd, triplets, batch_size, optimizer=None, generator=None):
+def _run_epoch(encoder, loss_fn, Xd, triplets, batch_size, optimizer=None, generator=None,
+               margins=None):
     """One pass over ``triplets``; trains when ``optimizer`` is given. Returns mean loss, acc
-    (averaged over batches, like Keras' Mean metrics)."""
+    (averaged over batches, like Keras' Mean metrics). With per-triplet ``margins`` the loss is
+    called as ``loss_fn(encoder, xb, training, margin=<margins of the batch>)``."""
     training = optimizer is not None
     encoder.train(training)
     tot_loss = torch.zeros((), device=Xd.device)
     tot_acc = torch.zeros((), device=Xd.device)
     nb = 0
     with torch.set_grad_enabled(training):
-        for xb in triplet_batches(Xd, triplets, batch_size, shuffle=training, generator=generator):
-            loss, acc = loss_fn(encoder, xb, training)
+        for batch in triplet_batches(Xd, triplets, batch_size, shuffle=training,
+                                     generator=generator, margins=margins):
+            if margins is None:
+                loss, acc = loss_fn(encoder, batch, training)
+            else:
+                loss, acc = loss_fn(encoder, batch[0], training, margin=batch[1])
             if training:
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
@@ -87,7 +95,7 @@ def _run_epoch(encoder, loss_fn, Xd, triplets, batch_size, optimizer=None, gener
 
 def fit(encoder, loss_fn, X, fit_triplets, mon_triplets=None, *, epochs=100, batch_size=256,
         learning_rate=1e-3, seed=0, patience=12, lr_patience=4, lr_factor=0.5, min_lr=1e-5,
-        device=None, verbose=True):
+        device=None, verbose=True, fit_margins=None, mon_margins=None):
     """Train ``encoder`` with Adam on triplet batches; returns a Keras-style history dict.
 
     ``loss_fn(encoder, xb, training) -> (loss, acc)`` takes a [3B, npts, 3] batch (anchors,
@@ -97,12 +105,20 @@ def fit(encoder, loss_fn, X, fit_triplets, mon_triplets=None, *, epochs=100, bat
       ``epochs``, whereas Keras restores only when it stops early);
     - ReduceLROnPlateau: multiply the learning rate by ``lr_factor`` after ``lr_patience``
       epochs without a 1e-4 improvement, down to ``min_lr``.
+
+    ``fit_margins`` / ``mon_margins`` (optional, one per triplet) are passed to ``loss_fn`` as
+    ``margin=`` for each batch, e.g. a margin that grows with the triplet's cc gap.
     """
     device = device or next(encoder.parameters()).device
     Xd = torch.as_tensor(np.ascontiguousarray(X), dtype=torch.float32, device=device)
     T_fit = torch.as_tensor(np.asarray(fit_triplets), dtype=torch.long, device=device)
     T_mon = (torch.as_tensor(np.asarray(mon_triplets), dtype=torch.long, device=device)
              if mon_triplets is not None and len(mon_triplets) else None)
+    M_fit, M_mon = (None if m is None else torch.as_tensor(np.asarray(m), dtype=torch.float32,
+                                                           device=device)
+                    for m in (fit_margins, mon_margins))
+    if T_mon is not None and (M_fit is None) != (M_mon is None):
+        raise ValueError("pass mon_margins together with fit_margins (or neither)")
     gen = torch.Generator().manual_seed(seed)   # CPU generator: the per-epoch permutation
     # Keras' Adam uses epsilon 1e-7 (torch's default is 1e-8)
     optimizer = torch.optim.Adam(encoder.parameters(), lr=learning_rate, eps=1e-7)
@@ -117,12 +133,12 @@ def fit(encoder, loss_fn, X, fit_triplets, mon_triplets=None, *, epochs=100, bat
     for epoch in range(epochs):
         t0 = time.perf_counter()
         lr = optimizer.param_groups[0]["lr"]
-        loss, acc = _run_epoch(encoder, loss_fn, Xd, T_fit, batch_size, optimizer, gen)
+        loss, acc = _run_epoch(encoder, loss_fn, Xd, T_fit, batch_size, optimizer, gen, M_fit)
         history["loss"].append(loss)
         history["triplet_acc"].append(acc)
         history["learning_rate"].append(lr)
         if T_mon is not None:
-            vloss, vacc = _run_epoch(encoder, loss_fn, Xd, T_mon, batch_size)
+            vloss, vacc = _run_epoch(encoder, loss_fn, Xd, T_mon, batch_size, margins=M_mon)
             history["val_loss"].append(vloss)
             history["val_triplet_acc"].append(vacc)
         _sync(device)

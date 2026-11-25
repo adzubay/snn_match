@@ -233,6 +233,107 @@ def split_monitor(data: StationData, fraction: float, seed: int = 0):
     return np.flatnonzero(~is_mon), np.flatnonzero(is_mon)
 
 
+def _cc_file(data: StationData, cc_values=None):
+    """calculate-cc's cc_matrix.h5 for ``data``: ``cc_values`` if given, else cc/cc_matrix.h5 in
+    the dataset's folder or the one above it (<outdir>/dataset.h5 or <outdir>/datasets/*.h5)."""
+    from pathlib import Path
+
+    from .cc import CC_FILE
+
+    if cc_values:
+        path = Path(cc_values)
+        if not path.is_file():
+            raise FileNotFoundError(f"{path} not found")
+        return path
+    here = Path(data.path).resolve().parent
+    tried = [d / "cc" / CC_FILE for d in (here, here.parent)]
+    for path in tried:
+        if path.is_file():
+            return path
+    raise FileNotFoundError(f"no {CC_FILE} at {' or '.join(map(str, tried))}; pass cc_values= "
+                            "(calculate-cc output)")
+
+
+def graded_triplets(data: StationData, per_anchor: int = 10, min_gap: float = 0.1,
+                    cc_floor: float = 0.2, bin_width: float = 0.1, seed: int = 0,
+                    cc_values=None, verbose: bool = True) -> StationData:
+    """The same data with ``triplets`` / ``cc_ap`` / ``cc_an`` replaced by triplets drawn from
+    the whole cc range, for a triplet loss whose margin grows with the cc gap.
+
+    create-dataset's triplets only cover the tails (cc >= pos_cc vs. cc < neg_cc), so nothing
+    teaches the order of the pairs in between. Here every pair of *training* windows at a
+    station with a cc in calculate-cc's cc_matrix.h5 is a candidate (``cc_values`` defaults to
+    cc/cc_matrix.h5 next to the dataset or one folder up; windows overlapping in time are left out, as in
+    create-dataset). For each training window as anchor, ``2 x per_anchor`` references are
+    drawn from its row with weights 1 / (number of its references in that ``bin_width`` cc
+    bin), so the rare high- and mid-cc partners are not swamped by the low-cc bulk. They are
+    paired up, the higher-cc one becoming the positive. A triplet is kept when
+    ``max(cc_ap, cc_floor) - max(cc_an, cc_floor) >= min_gap``: below ``cc_floor`` the cc is
+    mostly lag-search noise, so two low-cc references are never ordered against each other.
+
+    Held-out (dev/test) windows never appear, so ``check_no_leakage`` still holds. One
+    station's matrix is in memory at a time (float16).
+    """
+    from .cc import iter_cc
+
+    path = _cc_file(data, cc_values)
+    rng = np.random.default_rng(seed)
+    index = {(st, e): k for k, (st, e) in enumerate(zip(data.window_station, data.event_id))
+             if data.split[k] == "train"}
+    span = data.attrs.get("pre_pick", 0.0) + data.attrs.get("post_pick", 0.0)
+    triplets, cc_ap, cc_an = [], [], []
+    for s in iter_cc(path, stations=set(data.stations), dtype=np.float16):
+        idx = np.array([index.get((s.station, e), -1) for e in s.events], dtype=np.int64)
+        ok = np.flatnonzero(idx >= 0)
+        C = s.cc[np.ix_(ok, ok)]
+        del s
+        win, n = idx[ok], len(ok)
+        pt = data.p_time[win]
+        for a in range(n):
+            c = C[a].astype(np.float32)
+            valid = np.isfinite(c) & (np.abs(pt - pt[a]) >= span)   # also drops a itself
+            refs = np.flatnonzero(valid)
+            if len(refs) < 2:
+                continue
+            cf = np.maximum(c[refs], cc_floor)
+            b = np.floor((cf - cc_floor) / bin_width).astype(np.int64)
+            w = 1.0 / np.bincount(b)[b]
+            r = rng.choice(len(refs), size=(per_anchor, 2), p=w / w.sum())
+            c1, c2 = cf[r[:, 0]], cf[r[:, 1]]
+            good = np.abs(c1 - c2) >= min_gap
+            if not good.any():
+                continue
+            r, first = r[good], (c1 >= c2)[good]
+            p = refs[np.where(first, r[:, 0], r[:, 1])]
+            q = refs[np.where(first, r[:, 1], r[:, 0])]
+            triplets.append(np.column_stack([np.full(len(p), win[a]), win[p], win[q]]))
+            cc_ap.append(c[p])
+            cc_an.append(c[q])
+        del C
+    if not triplets:
+        raise RuntimeError("no graded triplets: no pairs of training windows with a cc found")
+    out = replace(data, triplets=np.concatenate(triplets).astype(np.int32),
+                  cc_ap=np.concatenate(cc_ap).astype(np.float32),
+                  cc_an=np.concatenate(cc_an).astype(np.float32))
+    if verbose:
+        gap = np.maximum(out.cc_ap, cc_floor) - np.maximum(out.cc_an, cc_floor)
+        print(f"graded triplets: {len(out.triplets):,} (dataset had {len(data.triplets):,}); "
+              f"cc gap (floored at {cc_floor:g}) median {np.median(gap):.2f}, 10-90% "
+              f"{np.percentile(gap, 10):.2f}-{np.percentile(gap, 90):.2f}")
+    return out
+
+
+def cc_gap_margin(data: StationData, rows, scale: float, cc_floor: float = 0.2) -> np.ndarray:
+    """Per-triplet margin ``scale x (max(cc_ap, floor) - max(cc_an, floor))`` for ``rows``.
+
+    Encodings lie on the unit sphere, where squared distance is 2 - 2 cos, so ``scale = 2``
+    asks for cos similarity to follow cc exactly (d(a,n) - d(a,p) >= 2 x the cc gap);
+    smaller scales ask only for the order with a proportionally smaller gap."""
+    rows = np.asarray(rows)
+    return (scale * (np.maximum(data.cc_ap[rows], cc_floor)
+                     - np.maximum(data.cc_an[rows], cc_floor))).astype(np.float32)
+
+
 # ---------------------------------------------------------------------------
 # tf.data and cropping
 # ---------------------------------------------------------------------------
@@ -398,7 +499,8 @@ def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None
 
 
 def subsample_by_cc(data: StationData, bin_width: float = 0.05, per_bin: int = 50,
-                    pool: str = "train", seed: int = 0, verbose: bool = True) -> StationData:
+                    pool: str = "train", seed: int = 0, verbose: bool = True,
+                    min_pos_cc: float = None) -> StationData:
     """The same data with each query's references cut down to at most ``per_bin`` per cc bin.
 
     For every held-out query, its references at its own station (training windows only for
@@ -415,6 +517,13 @@ def subsample_by_cc(data: StationData, bin_width: float = 0.05, per_bin: int = 5
     The scores are then relative to this sample, not the full catalogue: low-cc references are
     under-sampled, so e.g. ``best_rank`` is a rank among ~``per_bin`` x (number of bins)
     references. Compare methods only on the same subsample (same arguments).
+
+    ``min_pos_cc`` (optional) first drops every query whose best partner in the pool has
+    cc < ``min_pos_cc``. Datasets built with different ``pos_cc`` pick their queries with
+    different thresholds; with the same ``min_pos_cc`` (at least the largest ``pos_cc`` of the
+    datasets compared) they are scored on queries chosen by the same rule. Below the dataset's
+    own ``pos_cc`` it has no effect: the dataset holds no queries without a partner at
+    ``pos_cc``, and query_table skips queries without one in the pool.
     """
     import warnings
 
@@ -424,6 +533,20 @@ def subsample_by_cc(data: StationData, bin_width: float = 0.05, per_bin: int = 5
         pairs, cc = pairs[m], cc[m]
     elif pool != "all":
         raise ValueError("pool must be 'train' or 'all'")
+    if min_pos_cc is not None and len(cc):
+        pos_cc = data.attrs.get("pos_cc")
+        if pos_cc is not None and min_pos_cc < pos_cc:
+            warnings.warn(f"min_pos_cc {min_pos_cc:g} is below this dataset's pos_cc {pos_cc:g}, "
+                          f"so queries are still only those with a partner at cc >= {pos_cc:g}",
+                          stacklevel=2)
+        uq, inv = np.unique(pairs[:, 0], return_inverse=True)
+        best = np.full(len(uq), -np.inf, np.float32)
+        np.maximum.at(best, inv, cc)
+        m = best[inv] >= min_pos_cc
+        if verbose:
+            print(f"{data.eval_split} pool={pool}: {int((best >= min_pos_cc).sum())} of {len(uq)} "
+                  f"queries have a partner with cc >= min_pos_cc {min_pos_cc:g}")
+        pairs, cc = pairs[m], cc[m]
     if per_bin is None or not len(cc):
         return replace(data, query_pairs=pairs, query_cc=cc)
 
@@ -572,17 +695,13 @@ def all_station_pairs(data: StationData, cc_values=None, station=None):
     """(i, j, cc) for every pair of windows at the same loaded station in calculate-cc's
     cc_matrix.h5 (calculate-cc only correlates within a station).
 
-    ``cc_values`` defaults to <dataset folder>/cc/cc_matrix.h5 (the dataset's outdir).
+    ``cc_values`` defaults to cc/cc_matrix.h5 next to the dataset or one folder up.
     ``station`` limits the pairs to one station (all loaded stations by default). Pairs whose
     windows overlap in time are left out, as in create-dataset.
     """
-    from pathlib import Path
+    from .cc import iter_cc
 
-    from .cc import CC_FILE, iter_cc
-
-    path = Path(cc_values) if cc_values else Path(data.path).parent / "cc" / CC_FILE
-    if not path.is_file():
-        raise FileNotFoundError(f"{path} not found; pass cc_values= (calculate-cc output)")
+    path = _cc_file(data, cc_values)
     index = {(st, e): k for k, (st, e) in enumerate(zip(data.window_station, data.event_id))}
     wanted = set(data.stations) if station is None else {station}
     span = data.attrs.get("pre_pick", 0.0) + data.attrs.get("post_pick", 0.0)
