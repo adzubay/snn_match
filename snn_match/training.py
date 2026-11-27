@@ -511,7 +511,8 @@ def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None
 
 def subsample_by_cc(data: StationData, bin_width: float = 0.05, per_bin: int = 50,
                     pool: str = "train", seed: int = 0, verbose: bool = True,
-                    min_pos_cc: float = None) -> StationData:
+                    min_pos_cc: float = None, min_k: int = None,
+                    noise_cc: float = None) -> StationData:
     """The same data with each query's references cut down to at most ``per_bin`` per cc bin.
 
     For every held-out query, its references at its own station (training windows only for
@@ -535,6 +536,12 @@ def subsample_by_cc(data: StationData, bin_width: float = 0.05, per_bin: int = 5
     datasets compared) they are scored on queries chosen by the same rule. Below the dataset's
     own ``pos_cc`` it has no effect: the dataset holds no queries without a partner at
     ``pos_cc``, and query_table skips queries without one in the pool.
+
+    ``min_k`` / ``noise_cc`` (optional, together) then also drop every query with fewer than
+    ``min_k`` references in the pool at cc >= ``noise_cc``: queries with too few pairings above
+    the noise level have few references whose cc says anything, so their ndcg / recall@k mostly
+    score noise. Both filters count the full pool, before the subsampling (the same counts as
+    ``assess-validation --k``).
     """
     import warnings
 
@@ -558,6 +565,17 @@ def subsample_by_cc(data: StationData, bin_width: float = 0.05, per_bin: int = 5
             print(f"{data.eval_split} pool={pool}: {int((best >= min_pos_cc).sum())} of {len(uq)} "
                   f"queries have a partner with cc >= min_pos_cc {min_pos_cc:g}")
         pairs, cc = pairs[m], cc[m]
+    if min_k:
+        if noise_cc is None:
+            raise ValueError("min_k needs noise_cc (the cc a reference must reach to count)")
+        if len(cc):
+            uq, inv = np.unique(pairs[:, 0], return_inverse=True)
+            n_above = np.bincount(inv[cc >= noise_cc], minlength=len(uq))
+            m = n_above[inv] >= min_k
+            if verbose:
+                print(f"{data.eval_split} pool={pool}: {int((n_above >= min_k).sum())} of {len(uq)} "
+                      f"queries have >= {min_k} references with cc >= {noise_cc:g}")
+            pairs, cc = pairs[m], cc[m]
     if per_bin is None or not len(cc):
         return replace(data, query_pairs=pairs, query_cc=cc)
 

@@ -40,6 +40,7 @@ report-wf = "snn_match.cli:report_wf"
 calculate-cc = "snn_match.cli:calculate_cc"
 report-cc = "snn_match.cli:report_cc"
 create-dataset = "snn_match.cli:create_dataset"
+assess-validation = "snn_match.cli:assess_validation"
 
 [tool.setuptools]
 packages = ["snn_match"]

@@ -153,6 +153,42 @@ def _log_per_station(win_sta, split, triplets, held) -> None:
                     "and a negative): %s", len(no_tri), ", ".join(no_tri))
 
 
+def _draw_negatives(rng, cand, cc, n, bin_width=None, neg_cc=None):
+    """Up to ``n`` of the candidate indices ``cand`` (cc ``cc`` with the anchor or query).
+
+    ``bin_width`` None: a uniform random draw. Otherwise the candidates are grouped into cc bins
+    of that width counted down from ``neg_cc`` ([neg_cc - w, neg_cc), [neg_cc - 2w, neg_cc - w),
+    ...) and the draw is spread as evenly as possible over the bins that have candidates
+    (water-filling): every bin gets the same number, a bin with too few candidates gives all it
+    has and its unused share is spread over the others, and the remainder of the division goes
+    to randomly chosen bins that still have candidates. Within a bin the candidates are chosen
+    at random. Without binning, most negatives come from the bulk near cc 0.1; with it, harder
+    negatives just below neg_cc are drawn as often as easy ones."""
+    if cand.size <= n:
+        return cand
+    if bin_width is None:
+        return rng.choice(cand, size=n, replace=False)
+    b = np.floor((neg_cc - cc) / bin_width).astype(np.int64)     # 0 = the bin just below neg_cc
+    ub, inv, sizes = np.unique(b, return_inverse=True, return_counts=True)
+    # the largest level L with sum(min(size, L)) <= n (sum(min(size, L)) only changes slope at
+    # the bin sizes, so try those, then step up evenly over the bins still above L)
+    L = 0
+    for lev in np.unique(sizes):
+        if np.minimum(sizes, lev).sum() > n:
+            break
+        L = int(lev)
+    above = int((sizes > L).sum())
+    if above:
+        L += (n - int(np.minimum(sizes, L).sum())) // above
+    take = np.minimum(sizes, L)
+    left = n - int(take.sum())
+    if left:   # the remainder: one more each for randomly chosen bins with candidates left
+        spare = np.flatnonzero(take < sizes)
+        take[rng.choice(spare, size=left, replace=False)] += 1
+    picked = [rng.choice(cand[inv == g], size=int(take[g]), replace=False)
+              for g in range(len(ub)) if take[g]]
+    return np.concatenate(picked)
+
 def create_dataset(cfg) -> int:
     import h5py
 
@@ -203,7 +239,8 @@ def create_dataset(cfg) -> int:
                 if cand.size == 0:
                     n_short += 1
                     continue
-                negs = rng.choice(cand, size=min(cfg.neg_per_pos, cand.size), replace=False)
+                negs = _draw_negatives(rng, cand, C[a, cand], cfg.neg_per_pos, cfg.neg_cc_bin,
+                                       cfg.neg_cc)
                 if negs.size < cfg.neg_per_pos:
                     n_short += 1
                 triplets.append(np.column_stack([np.full(negs.size, wi[a]),
@@ -219,8 +256,8 @@ def create_dataset(cfg) -> int:
             if refs_hi.size == 0:
                 continue
             refs_lo = np.nonzero(low[q])[0]
-            if refs_lo.size > cfg.neg_per_pos:
-                refs_lo = rng.choice(refs_lo, size=cfg.neg_per_pos, replace=False)
+            refs_lo = _draw_negatives(rng, refs_lo, C[q, refs_lo], cfg.neg_per_pos,
+                                      cfg.neg_cc_bin, cfg.neg_cc)
             refs = np.concatenate([refs_hi, refs_lo])
             h["pairs"].append(np.column_stack([np.full(refs.size, wi[q]), wi[refs]]))
             h["cc"].append(C[q, refs].astype(np.float32))
@@ -309,6 +346,7 @@ def create_dataset(cfg) -> int:
         f.attrs["pos_cc"] = cfg.pos_cc
         f.attrs["neg_cc"] = cfg.neg_cc
         f.attrs["neg_per_pos"] = cfg.neg_per_pos
+        f.attrs["neg_cc_bin"] = cfg.neg_cc_bin if cfg.neg_cc_bin is not None else np.nan
         f.attrs["val_fraction"] = cfg.val_fraction
         f.attrs["test_fraction"] = cfg.test_fraction
         f.attrs["test_after"] = str(cfg.test_after) if cfg.test_after is not None else ""
@@ -326,6 +364,13 @@ def create_dataset(cfg) -> int:
     log.info("Training: %d positive pairs -> %d triplets (both orderings, up to %d negatives "
              "each; %d orderings had fewer negatives available)", n_pos_pairs, len(triplets),
              cfg.neg_per_pos, n_short)
+    if cfg.neg_cc_bin is not None:
+        top = cfg.neg_cc
+        edges = np.arange(top, min(cc_an.min(), top) - cfg.neg_cc_bin, -cfg.neg_cc_bin)[::-1]
+        hist, _ = np.histogram(cc_an, bins=edges)
+        log.info("Negatives balanced over %g-wide cc bins below neg_cc %g; triplets per bin: %s",
+                 cfg.neg_cc_bin, top, ", ".join(f"[{lo:+.2f}, {hi:+.2f}) {n}" for lo, hi, n
+                                                 in zip(edges[:-1], edges[1:], hist) if n))
     for name, h in held.items():
         lab, ref = np.asarray(h["label"]), np.asarray(h["ref_split"])
         log.info("%s: %d query windows; %d high-cc pairs (%d with a training window) and %d "

@@ -83,6 +83,15 @@ COMMANDS = {
                        "dataset:create_dataset"),
 }
 
+# Commands with their own arguments instead of a config file: name -> (description, "module:function"),
+# where the function takes argv and parses it itself.
+ARG_COMMANDS = {
+    "assess-validation": ("Usable pairings of a dataset's validation queries: histogram by the "
+                          "number of references with cc >= --cc_thresh, or (--k) usable queries "
+                          "vs. cc threshold (args: dataset min_pos_cc --cc_thresh T | --k K).",
+                          "validation:run"),
+}
+
 FETCH_WF_EVENTS_EPILOG = """\
 catalog   `catalog` must be QuakeML. Each event's preferred origin (else its first)
           is used; events outside starttime/endtime (if set) are skipped.
@@ -187,11 +196,16 @@ split     Three groups of events; every window of an event is in its event's gro
 train     At each station, every pair of training events with cc >= pos_cc gives two
           orderings (anchor, positive) and (positive, anchor). Each ordering gets up
           to `neg_per_pos` (default 10) negatives: training events at the same station
-          whose cc with both the anchor and the positive is < `neg_cc` (default 0.5).
+          whose cc with both the anchor and the positive is < `neg_cc` (default 0.5),
+          drawn at random; with `neg_cc_bin` (e.g. 0.1) the draw is spread evenly over
+          cc(anchor, negative) bins that wide below neg_cc (a bin short of candidates
+          passes its share to the others), so hard negatives just below neg_cc are as
+          common as easy ones near cc 0.
           Triplets never mix stations (checked before writing). Triplets are shuffled.
 dev/test  Each dev (or test) window with at least one cc >= pos_cc partner at its
           station is a query. It is paired with all those partners (label 1; partners may be
           training windows) and with up to neg_per_pos partners with cc < neg_cc
+          (balanced over cc bins too with `neg_cc_bin`)
           (label 0). Encode both windows of a pair and compare their distance.
 storage   Each event-station window with correlations is stored once in X (also
           those in no triplet, so the reference catalogue is complete); triplets and
@@ -210,7 +224,7 @@ output    `dataset` (default <outdir>/dataset.h5), overwritten:
               ref_split        the reference's group (train, dev or test)
               all_pairs,       each query vs. every other window at its station
                 all_cc         with its cc (for ranking metrics)
-          attrs: sr, pre_pick, post_pick, pos_cc, neg_cc, neg_per_pos, val_fraction,
+          attrs: sr, pre_pick, post_pick, pos_cc, neg_cc, neg_per_pos, neg_cc_bin, val_fraction,
           test_fraction, test_after, seed, dev_events, test_events and the processing
           and cc settings (JSON).
 """
@@ -256,6 +270,10 @@ EPILOGS = {"cut-wf": CUT_WF_EPILOG, "filter-cat": FILTER_CAT_EPILOG, "fetch-wf-e
 
 
 def _command(name: str, argv=None) -> int:
+    if name in ARG_COMMANDS:
+        module_name, func_name = ARG_COMMANDS[name][1].split(":")
+        module = importlib.import_module(f".{module_name}", __package__)
+        return getattr(module, func_name)(argv)
     description, target = COMMANDS[name]
     return _run(name, description, target, argv, epilog=EPILOGS.get(name))
 
@@ -263,11 +281,12 @@ def _command(name: str, argv=None) -> int:
 def main(argv=None) -> int:
     """``snn-match -h`` lists every command; ``snn-match <command> config.yml`` runs one."""
     argv = sys.argv[1:] if argv is None else list(argv)
-    width = max(map(len, COMMANDS)) + 2
+    all_commands = {**COMMANDS, **ARG_COMMANDS}
+    width = max(map(len, all_commands)) + 2
     cols = max(60, min(shutil.get_terminal_size().columns, 100))
     listing = "\n".join(
         textwrap.fill(d, cols, initial_indent=f"  {n:<{width}}", subsequent_indent=" " * (width + 2))
-        for n, (d, _) in COMMANDS.items()
+        for n, (d, _) in all_commands.items()
     )
     usage = (
         "usage: snn-match <command> config.yml [-v]\n\n"
@@ -280,7 +299,7 @@ def main(argv=None) -> int:
         print(usage)
         return 0 if argv else 2
     name = argv[0].replace("_", "-")
-    if name not in COMMANDS:
+    if name not in all_commands:
         print(f"snn-match: unknown command {argv[0]!r}\n\n{usage}", file=sys.stderr)
         return 2
     return _command(name, argv[1:])
@@ -340,3 +359,7 @@ def filter_cat(argv=None) -> int:
 
 def cut_wf(argv=None) -> int:
     return _command("cut-wf", argv)
+
+
+def assess_validation(argv=None) -> int:
+    return _command("assess-validation", argv)
