@@ -15,6 +15,7 @@ from obspy import UTCDateTime, read
 from .cc import cc_dir, cc_path, iter_cc, read_index
 from .config import ConfigError
 from .preprocess import read_settings
+from .sampling import balanced_draw
 
 log = logging.getLogger(__name__)
 
@@ -169,25 +170,8 @@ def _draw_negatives(rng, cand, cc, n, bin_width=None, neg_cc=None):
     if bin_width is None:
         return rng.choice(cand, size=n, replace=False)
     b = np.floor((neg_cc - cc) / bin_width).astype(np.int64)     # 0 = the bin just below neg_cc
-    ub, inv, sizes = np.unique(b, return_inverse=True, return_counts=True)
-    # the largest level L with sum(min(size, L)) <= n (sum(min(size, L)) only changes slope at
-    # the bin sizes, so try those, then step up evenly over the bins still above L)
-    L = 0
-    for lev in np.unique(sizes):
-        if np.minimum(sizes, lev).sum() > n:
-            break
-        L = int(lev)
-    above = int((sizes > L).sum())
-    if above:
-        L += (n - int(np.minimum(sizes, L).sum())) // above
-    take = np.minimum(sizes, L)
-    left = n - int(take.sum())
-    if left:   # the remainder: one more each for randomly chosen bins with candidates left
-        spare = np.flatnonzero(take < sizes)
-        take[rng.choice(spare, size=left, replace=False)] += 1
-    picked = [rng.choice(cand[inv == g], size=int(take[g]), replace=False)
-              for g in range(len(ub)) if take[g]]
-    return np.concatenate(picked)
+    return balanced_draw(rng, cand, b, n)
+
 
 def create_dataset(cfg) -> int:
     import h5py

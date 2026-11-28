@@ -199,22 +199,40 @@ def check_no_leakage(data: StationData) -> None:
             f"a {name} query is paired with another station's window"
 
 
-def cap_per_station(data: StationData, rows, max_per_station, seed: int = 0) -> np.ndarray:
+def cap_per_station(data: StationData, rows, max_per_station, seed: int = 0,
+                    pos_cc_bin: float = None) -> np.ndarray:
     """At most ``max_per_station`` of the triplet ``rows`` per station, drawn at random.
 
     The number of triplets grows with the square of a station's event count, so one busy
     station can dominate training. ``None`` keeps every row.
+
+    ``pos_cc_bin`` (optional, a cc width such as 0.05): within each station, spread the draw as
+    evenly as possible over anchor-positive cc bins of that width, counted up from the dataset's
+    pos_cc ([pos_cc, pos_cc + w), [pos_cc + w, pos_cc + 2w), ...). A bin with too few triplets
+    gives all it has and its unused share goes to the other bins. Positive pairs just above
+    pos_cc far outnumber near-repeats close to cc 1, so the uniform draw is mostly the former;
+    balanced, the near-repeats are drawn as often. Without it the draw is exactly as before.
     """
     rows = np.asarray(rows)
     if max_per_station is None:
         return rows
     rng = np.random.default_rng(seed)
     sta = data.window_station[data.triplets[rows, 0]]
+    if pos_cc_bin is not None:
+        from .sampling import balanced_draw
+
+        lo = data.attrs.get("pos_cc", float(np.min(data.cc_ap[rows])) if len(rows) else 0.0)
+        pbin = np.floor((data.cc_ap[rows] - lo) / pos_cc_bin).astype(np.int64)
     out = []
     for s in np.unique(sta):
-        r = rows[sta == s]
-        out.append(rng.choice(r, size=max_per_station, replace=False)
-                   if len(r) > max_per_station else r)
+        m = sta == s
+        r = rows[m]
+        if len(r) <= max_per_station:
+            out.append(r)
+        elif pos_cc_bin is None:
+            out.append(rng.choice(r, size=max_per_station, replace=False))
+        else:
+            out.append(balanced_draw(rng, r, pbin[m], max_per_station))
     return np.sort(np.concatenate(out)) if out else rows
 
 
@@ -440,7 +458,7 @@ def _group_by_query(pairs):
 
 
 def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None,
-                rank=None, station=None, recall="pos_cc") -> list:
+                rank=None, station=None, recall="pos_cc", k_pos_cc=None) -> list:
     """Per-query retrieval scores.
 
     For each held-out query, references are the other windows at the query's own station
@@ -459,11 +477,19 @@ def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None
     - auc: probability that a reference with cc >= pos_cc is nearer than one with cc < neg_cc
       (0.5 = no separation, 1 = every high-cc reference is nearer than every dissimilar one).
 
+    ``ks`` may also hold ``"k_pos"``: a per-query k, the number of the query's references with
+    cc >= ``k_pos_cc`` (stored as ``k_pos`` in its row). recall@k_pos is then the share of its
+    k_pos nearest references that have cc >= k_pos_cc (all of them = 1: the encoder puts every
+    highly similar reference first), and ndcg@k_pos is ndcg over those k_pos nearest. A query
+    with no reference at k_pos_cc gets NaN for both (not counted in the averages).
+
     ``rank`` overrides the ordering: a function (query, refs) -> refs in rank order (used for
     the random baseline). ``station`` limits the queries to one NET.STA.
     """
     if recall not in ("pos_cc", "top_cc"):
         raise ValueError(f"recall must be 'pos_cc' or 'top_cc', not {recall!r}")
+    if "k_pos" in ks and k_pos_cc is None:
+        raise ValueError('ks contains "k_pos": pass k_pos_cc (the high-similarity cc threshold)')
     pos_cc = data.attrs.get("pos_cc", 0.8) if pos_cc is None else pos_cc
     neg_cc = data.attrs.get("neg_cc", 0.5)
     rows = []
@@ -496,6 +522,14 @@ def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None
                    nn_cc=float(cc[order[0]]),
                    best_rank=int(np.flatnonzero(order == best)[0]) + 1, auc=auc)
         for k in ks:
+            if k == "k_pos":
+                # per-query k: as many nearest references as there are highly similar ones
+                kp = int((cc >= k_pos_cc).sum())
+                row["k_pos"] = kp
+                row["ndcg@k_pos"] = _ndcg(gains[order], gains, kp) if kp else np.nan
+                row["recall@k_pos"] = (float((cc[order[:kp]] >= k_pos_cc).sum()) / kp
+                                       if kp else np.nan)
+                continue
             row[f"ndcg@{k}"] = _ndcg(gains[order], gains, k)
             if recall == "top_cc":
                 # share of the k highest-cc references that are among the k nearest
@@ -512,7 +546,7 @@ def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None
 def subsample_by_cc(data: StationData, bin_width: float = 0.05, per_bin: int = 50,
                     pool: str = "train", seed: int = 0, verbose: bool = True,
                     min_pos_cc: float = None, min_k: int = None,
-                    noise_cc: float = None) -> StationData:
+                    noise_cc: float = None, keep_cc: float = None) -> StationData:
     """The same data with each query's references cut down to at most ``per_bin`` per cc bin.
 
     For every held-out query, its references at its own station (training windows only for
@@ -542,6 +576,10 @@ def subsample_by_cc(data: StationData, bin_width: float = 0.05, per_bin: int = 5
     the noise level have few references whose cc says anything, so their ndcg / recall@k mostly
     score noise. Both filters count the full pool, before the subsampling (the same counts as
     ``assess-validation --k``).
+
+    ``keep_cc`` (optional) keeps every reference with cc >= ``keep_cc``, however crowded its bin,
+    so a per-query k counted on the subsample (query_table's ``"k_pos"``) equals the count in
+    the full pool.
     """
     import warnings
 
@@ -598,6 +636,8 @@ def subsample_by_cc(data: StationData, bin_width: float = 0.05, per_bin: int = 5
     by_cc = np.lexsort((cc, pairs[:, 0]))                    # by query, then cc ascending
     last = np.r_[pairs[by_cc[1:], 0] != pairs[by_cc[:-1], 0], True]
     keep = np.union1d(keep, by_cc[last])                     # + each query's highest-cc pair
+    if keep_cc is not None:
+        keep = np.union1d(keep, np.flatnonzero(cc >= keep_cc))   # + every pair at/above keep_cc
 
     # shortfall per bin, counting queries with no pair in a bin as having 0
     g_q, g_b = q_s[starts], b_s[starts]
@@ -624,6 +664,35 @@ def subsample_by_cc(data: StationData, bin_width: float = 0.05, per_bin: int = 5
     return replace(data, query_pairs=pairs[keep], query_cc=cc[keep])
 
 
+def plot_k_pos(rows, k_pos_cc, title=""):
+    """Histogram of the per-query k (references with cc >= ``k_pos_cc``) over query_table rows
+    computed with ``"k_pos"`` in ks, in widening bins (0, 1, 2, 3-4, 5-9, 10-19, ...)."""
+    import matplotlib.pyplot as plt
+    from .validation import bin_label, k_bins
+
+    kp = np.array([r["k_pos"] for r in rows if "k_pos" in r], dtype=int)
+    if not len(kp):
+        print("no per-query k: score with \"k_pos\" in ks")
+        return
+    edges = k_bins(int(kp.max()))
+    counts = np.bincount(np.searchsorted(edges, kp, side="right") - 1, minlength=len(edges) - 1)
+    x = np.arange(len(edges) - 1)
+    fig, ax = plt.subplots(figsize=(max(6, 0.55 * len(x) + 2), 3.6), constrained_layout=True)
+    ax.bar(x, counts, width=0.8, color="#257de0")
+    for xi, c in zip(x, counts):
+        if c:
+            ax.text(xi, c, f"{c:,}", ha="center", va="bottom", fontsize=7, color="#59636e")
+    ax.set_xticks(x, [bin_label(a, b) for a, b in zip(edges[:-1], edges[1:])], rotation=45,
+                  ha="right", fontsize=8)
+    ax.set_xlabel(f"k = references with cc >= {k_pos_cc:g} (scores use the k nearest)")
+    ax.set_ylabel("queries")
+    ax.set_title(f"{title}{len(kp):,} queries, median k {np.median(kp):g}", fontsize=10)
+    ax.grid(axis="y", color="#d0d7de", lw=0.5); ax.set_axisbelow(True)
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
+    plt.show()
+
+
 def summarize(rows, ks=(1, 5, 10)) -> dict:
     """Mean of each score over the queries where it is defined, and under "n <score>" the
     number of those queries (AUC, for one, needs a reference below neg_cc as well)."""
@@ -637,12 +706,25 @@ def summarize(rows, ks=(1, 5, 10)) -> dict:
         out[key] = float(np.nanmean(v)) if n[key] else np.nan
     out["median best_rank"] = float(np.median([r["best_rank"] for r in rows]))
     n["median best_rank"] = len(rows)
+    if "k_pos" in ks:
+        kp = np.array([r["k_pos"] for r in rows])
+        ok = kp > 0
+        # pooled recall: hits over all queries / sum of their k, so a query with k near-repeats
+        # weighs k times as much as one with a single near-repeat (the mean weighs them equally)
+        hits = np.array([r["recall@k_pos"] for r in rows], dtype=float)[ok] * kp[ok]
+        pooled = float(hits.sum() / kp[ok].sum()) if ok.any() else np.nan
+        items = list(out.items())
+        at = [k for k, _ in items].index("recall@k_pos") + 1    # column next to the mean
+        out = dict(items[:at] + [("pooled recall@k_pos", pooled)] + items[at:])
+        n["pooled recall@k_pos"] = int(ok.sum())
+        out["median k_pos"] = float(np.median(kp[ok])) if ok.any() else np.nan
+        n["median k_pos"] = int(ok.sum())
     out.update({f"n {key}": c for key, c in n.items()})
     return out
 
 
 def random_baseline(data, pool="train", ks=(1, 5, 10), n_draws=None, seed=0,
-                    station=None, target=10_000, recall="pos_cc") -> dict:
+                    station=None, target=10_000, recall="pos_cc", k_pos_cc=None) -> dict:
     """Average scores of a random ranking (what an encoder that learned nothing would get).
 
     ``n_draws`` random rankings of every query; None picks enough draws for about ``target``
@@ -650,20 +732,21 @@ def random_baseline(data, pool="train", ks=(1, 5, 10), n_draws=None, seed=0,
     a few draws suffice with thousands of queries, a single station's few dozen need more."""
     rng = np.random.default_rng(seed)
     rand = lambda q, r: rng.permutation(r)
-    first = summarize(query_table(None, data, pool, ks, rank=rand, station=station, recall=recall), ks)
+    first = summarize(query_table(None, data, pool, ks, rank=rand, station=station, recall=recall,
+                                  k_pos_cc=k_pos_cc), ks)
     if not first:
         return {}
     if n_draws is None:
         n_draws = int(np.clip(np.ceil(target / first["queries"]), 5, 200))
-    draws = [first] + [summarize(query_table(None, data, pool, ks, rank=rand, station=station, recall=recall),
-                                 ks) for _ in range(n_draws - 1)]
+    draws = [first] + [summarize(query_table(None, data, pool, ks, rank=rand, station=station, recall=recall,
+                                             k_pos_cc=k_pos_cc), ks) for _ in range(n_draws - 1)]
     # query counts are the same in every draw (they depend on the cc values, not the ranking)
     return {k: first[k] if k == "queries" or k.startswith("n ") else
             float(np.mean([d[k] for d in draws])) for k in draws[0]}
 
 
 def station_breakdown(embeddings: dict, data: StationData, pool="train", ks=(1, 5, 10),
-                      metric=None, seed=0, n_draws=None, recall="pos_cc") -> dict:
+                      metric=None, seed=0, n_draws=None, recall="pos_cc", k_pos_cc=None) -> dict:
     """Print one row per station: its scored queries and ``metric`` (default ndcg@max(ks)) for
     each encoding in ``embeddings`` ({name: emb}) and for a random ranking.
 
@@ -671,7 +754,8 @@ def station_breakdown(embeddings: dict, data: StationData, pool="train", ks=(1, 
     station's retrieval quality. Returns {station: {method: summary}}.
     """
     metric = metric or f"ndcg@{ks[-1]}"
-    rows = {name: query_table(e, data, pool, ks, recall=recall) for name, e in embeddings.items()}
+    rows = {name: query_table(e, data, pool, ks, recall=recall, k_pos_cc=k_pos_cc)
+            for name, e in embeddings.items()}
     names = list(embeddings) + ["random"]
     width = max([len(s) for s in data.stations] + [7]) + 2
     cols = [max(9, len(n) + 2) for n in names]
@@ -685,7 +769,7 @@ def station_breakdown(embeddings: dict, data: StationData, pool="train", ks=(1, 
         n_q = first.get(f"n {metric}", first.get("queries", 0))   # queries behind ``metric``
         # fewer random rankings per station than overall: ~3000 per station is enough there
         res["random"] = (random_baseline(data, pool, ks, n_draws, seed, station=sta, target=3000,
-                                         recall=recall)
+                                         recall=recall, k_pos_cc=k_pos_cc)
                          if n_q else {})
         out[sta] = res
         print(f"{sta:<{width}}{n_q:>8}" + "".join(f"{res[n].get(metric, np.nan):>{c}.3f}"
@@ -702,7 +786,8 @@ def compare_table(results: dict):
     cols = [max(9, len(k) + 2) for k in keys]
     print(f"{'':<{width}}" + "".join(f"{k:>{c}}" for k, c in zip(keys, cols)))
     for m, s in results.items():
-        fmt = lambda k, c: (f"{s.get(k, np.nan):>{c}.1f}" if "rank" in k else f"{s.get(k, np.nan):>{c}.3f}")
+        fmt = lambda k, c: (f"{s.get(k, np.nan):>{c}.1f}" if k.startswith("median")
+                            else f"{s.get(k, np.nan):>{c}.3f}")
         print(f"{m:<{width}}" + "".join(fmt(k, c) for k, c in zip(keys, cols)))
     counts = {m: tuple(s.get(f"n {k}", s.get("queries")) for k in keys) for m, s in results.items()}
     cnt = lambda v, c: f"{'-' if v is None else v:>{c}}"
