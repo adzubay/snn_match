@@ -487,7 +487,7 @@ def _spearman(pos_at, cc, q, bin_width=None, per_bin=None, seed=0):
 def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None,
                 rank=None, station=None, recall="pos_cc", k_pos_cc=None,
                 gain_floor=0.0, spearman_bin=None, spearman_per_bin=None,
-                spearman_seed=0) -> list:
+                spearman_seed=0, query_emb=None) -> list:
     """Per-query retrieval scores.
 
     For each held-out query, references are the other windows at the query's own station
@@ -519,7 +519,10 @@ def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None
     ranked first); a query with none gets NaN (not counted in the averages). ndcg stays at ``ks``.
 
     ``rank`` overrides the ordering: a function (query, refs) -> refs in rank order (used for
-    the random baseline). ``station`` limits the queries to one NET.STA.
+    the random baseline). ``station`` limits the queries to one NET.STA. ``query_emb`` (same
+    shape as ``emb``) encodes the queries differently from the references: query q is
+    ``query_emb[q]``, its references stay ``emb[refs]`` (e.g. queries cropped off-centre, to
+    test pick-error tolerance).
     """
     if recall not in ("pos_cc", "top_cc"):
         raise ValueError(f"recall must be 'pos_cc' or 'top_cc', not {recall!r}")
@@ -540,7 +543,8 @@ def query_table(emb, data: StationData, pool="train", ks=(1, 5, 10), pos_cc=None
         if len(refs) < 2 or cc.max() < pos_cc:
             continue  # nothing highly correlated to retrieve in this pool
         if rank is None:
-            d = np.sum((emb[refs] - emb[q]) ** 2, axis=1)
+            qv = (emb if query_emb is None else query_emb)[q]
+            d = np.sum((emb[refs] - qv) ** 2, axis=1)
             order = np.argsort(d, kind="stable")
         else:
             order = rank(q, np.arange(len(refs)))
