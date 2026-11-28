@@ -59,6 +59,7 @@ pos_cc: 0.9               # anchor-positive: cc >= pos_cc
 neg_cc: 0.3               # negative: cc < neg_cc with both anchor and positive
 neg_per_pos: 10           # negatives per (anchor, positive) ordering
 # neg_cc_bin: 0.1         # balance negatives over cc bins this wide below neg_cc (default: uniform draw)
+# graded_cc_floor: 0.3     # with neg_cc_bin: every cc below this is one bin (default: no floor)
 val_fraction: 0.2         # dev: fraction of events (with a positive pair) held out to compare settings
 # test_after: "2019-07-22T00:00:00"  # test: every event from this time on (train on the past, test later)
 # test_fraction: 0.2      # test, if test_after is not set: random fraction of events with a positive pair

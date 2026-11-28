@@ -200,7 +200,9 @@ train     At each station, every pair of training events with cc >= pos_cc gives
           drawn at random; with `neg_cc_bin` (e.g. 0.1) the draw is spread evenly over
           cc(anchor, negative) bins that wide below neg_cc (a bin short of candidates
           passes its share to the others), so hard negatives just below neg_cc are as
-          common as easy ones near cc 0.
+          common as easy ones near cc 0. `graded_cc_floor` (e.g. 0.3, with neg_cc_bin)
+          puts every cc below it into a single bin: noise-level negatives together get
+          one bin's share and the bins from the floor up to neg_cc the rest.
           Triplets never mix stations (checked before writing). Triplets are shuffled.
 dev/test  Each dev (or test) window with at least one cc >= pos_cc partner at its
           station is a query. It is paired with all those partners (label 1; partners may be
@@ -224,7 +226,7 @@ output    `dataset` (default <outdir>/dataset.h5), overwritten:
               ref_split        the reference's group (train, dev or test)
               all_pairs,       each query vs. every other window at its station
                 all_cc         with its cc (for ranking metrics)
-          attrs: sr, pre_pick, post_pick, pos_cc, neg_cc, neg_per_pos, neg_cc_bin, val_fraction,
+          attrs: sr, pre_pick, post_pick, pos_cc, neg_cc, neg_per_pos, neg_cc_bin, graded_cc_floor, val_fraction,
           test_fraction, test_after, seed, dev_events, test_events and the processing
           and cc settings (JSON).
 """

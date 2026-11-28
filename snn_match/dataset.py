@@ -154,7 +154,7 @@ def _log_per_station(win_sta, split, triplets, held) -> None:
                     "and a negative): %s", len(no_tri), ", ".join(no_tri))
 
 
-def _draw_negatives(rng, cand, cc, n, bin_width=None, neg_cc=None):
+def _draw_negatives(rng, cand, cc, n, bin_width=None, neg_cc=None, cc_floor=None):
     """Up to ``n`` of the candidate indices ``cand`` (cc ``cc`` with the anchor or query).
 
     ``bin_width`` None: a uniform random draw. Otherwise the candidates are grouped into cc bins
@@ -164,12 +164,18 @@ def _draw_negatives(rng, cand, cc, n, bin_width=None, neg_cc=None):
     has and its unused share is spread over the others, and the remainder of the division goes
     to randomly chosen bins that still have candidates. Within a bin the candidates are chosen
     at random. Without binning, most negatives come from the bulk near cc 0.1; with it, harder
-    negatives just below neg_cc are drawn as often as easy ones."""
+    negatives just below neg_cc are drawn as often as easy ones.
+
+    ``cc_floor`` (with ``bin_width``): every candidate with cc < cc_floor goes into one bin
+    instead of several, so the noise-level negatives (whose cc ordering means little) together
+    get one bin's share and the bins between cc_floor and neg_cc get the rest."""
     if cand.size <= n:
         return cand
     if bin_width is None:
         return rng.choice(cand, size=n, replace=False)
     b = np.floor((neg_cc - cc) / bin_width).astype(np.int64)     # 0 = the bin just below neg_cc
+    if cc_floor is not None:
+        b = np.where(cc < cc_floor, np.iinfo(np.int64).max, b)   # one bin for everything below
     return balanced_draw(rng, cand, b, n)
 
 
@@ -224,7 +230,7 @@ def create_dataset(cfg) -> int:
                     n_short += 1
                     continue
                 negs = _draw_negatives(rng, cand, C[a, cand], cfg.neg_per_pos, cfg.neg_cc_bin,
-                                       cfg.neg_cc)
+                                       cfg.neg_cc, cfg.graded_cc_floor)
                 if negs.size < cfg.neg_per_pos:
                     n_short += 1
                 triplets.append(np.column_stack([np.full(negs.size, wi[a]),
@@ -241,7 +247,7 @@ def create_dataset(cfg) -> int:
                 continue
             refs_lo = np.nonzero(low[q])[0]
             refs_lo = _draw_negatives(rng, refs_lo, C[q, refs_lo], cfg.neg_per_pos,
-                                      cfg.neg_cc_bin, cfg.neg_cc)
+                                      cfg.neg_cc_bin, cfg.neg_cc, cfg.graded_cc_floor)
             refs = np.concatenate([refs_hi, refs_lo])
             h["pairs"].append(np.column_stack([np.full(refs.size, wi[q]), wi[refs]]))
             h["cc"].append(C[q, refs].astype(np.float32))
@@ -331,6 +337,8 @@ def create_dataset(cfg) -> int:
         f.attrs["neg_cc"] = cfg.neg_cc
         f.attrs["neg_per_pos"] = cfg.neg_per_pos
         f.attrs["neg_cc_bin"] = cfg.neg_cc_bin if cfg.neg_cc_bin is not None else np.nan
+        f.attrs["graded_cc_floor"] = (cfg.graded_cc_floor if cfg.graded_cc_floor is not None
+                                      else np.nan)
         f.attrs["val_fraction"] = cfg.val_fraction
         f.attrs["test_fraction"] = cfg.test_fraction
         f.attrs["test_after"] = str(cfg.test_after) if cfg.test_after is not None else ""
@@ -349,12 +357,18 @@ def create_dataset(cfg) -> int:
              "each; %d orderings had fewer negatives available)", n_pos_pairs, len(triplets),
              cfg.neg_per_pos, n_short)
     if cfg.neg_cc_bin is not None:
-        top = cfg.neg_cc
+        top, fl = cfg.neg_cc, cfg.graded_cc_floor
         edges = np.arange(top, min(cc_an.min(), top) - cfg.neg_cc_bin, -cfg.neg_cc_bin)[::-1]
+        if fl is not None:   # the bins drawn from: one below the floor, neg_cc_bin-wide above it
+            edges = np.r_[min(cc_an.min(), fl), fl, edges[edges > fl]]
         hist, _ = np.histogram(cc_an, bins=edges)
-        log.info("Negatives balanced over %g-wide cc bins below neg_cc %g; triplets per bin: %s",
-                 cfg.neg_cc_bin, top, ", ".join(f"[{lo:+.2f}, {hi:+.2f}) {n}" for lo, hi, n
-                                                 in zip(edges[:-1], edges[1:], hist) if n))
+        log.info("Negatives balanced over %g-wide cc bins below neg_cc %g%s; triplets per bin: %s",
+                 cfg.neg_cc_bin, top, f" (all cc < {fl:g} in one bin)" if fl is not None else "",
+                 ", ".join(f"[{lo:+.2f}, {hi:+.2f}) {n}" for lo, hi, n
+                           in zip(edges[:-1], edges[1:], hist) if n))
+    elif cfg.graded_cc_floor is not None:
+        log.warning("graded_cc_floor is set but neg_cc_bin is not: it only groups the neg_cc_bin "
+                    "bins, so it has no effect (negatives are drawn uniformly)")
     for name, h in held.items():
         lab, ref = np.asarray(h["label"]), np.asarray(h["ref_split"])
         log.info("%s: %d query windows; %d high-cc pairs (%d with a training window) and %d "

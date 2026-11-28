@@ -143,6 +143,7 @@ class Config:
     neg_cc: float = 0.5               # negatives: cc < neg_cc with both anchor and positive
     neg_per_pos: int = 10             # negatives drawn per (anchor, positive) ordering
     neg_cc_bin: Optional[float] = None  # balance negatives over cc bins this wide below neg_cc (None = uniform)
+    graded_cc_floor: Optional[float] = None  # with neg_cc_bin: all cc below this form one bin
     val_fraction: float = 0.2         # dev: fraction of events (with a positive pair) held out
     test_fraction: float = 0.0        # test: fraction of events with a positive pair, at random
     test_after: Optional[UTCDateTime] = None  # test: every event at/after this time (overrides test_fraction)
@@ -227,6 +228,8 @@ class Config:
             raise ConfigError("'neg_per_pos' must be at least 1")
         if self.neg_cc_bin is not None and not 0 < self.neg_cc_bin <= 2:
             raise ConfigError("'neg_cc_bin' must be in (0, 2] (a cc bin width, e.g. 0.1)")
+        if self.graded_cc_floor is not None and not -1 < self.graded_cc_floor < self.neg_cc:
+            raise ConfigError("'graded_cc_floor' must be above -1 and below neg_cc")
         if not 0 <= self.val_fraction < 1:
             raise ConfigError("'val_fraction' must be in [0, 1)")
         if not 0 <= self.test_fraction < 1 or self.val_fraction + self.test_fraction >= 1:
@@ -320,6 +323,7 @@ def load_config(path) -> Config:
         neg_cc=num("neg_cc", 0.5),
         neg_per_pos=ints["neg_per_pos"] if ints["neg_per_pos"] is not None else 10,
         neg_cc_bin=_float(raw.get("neg_cc_bin"), "neg_cc_bin"),
+        graded_cc_floor=_float(raw.get("graded_cc_floor"), "graded_cc_floor"),
         val_fraction=num("val_fraction", 0.2),
         test_fraction=num("test_fraction", 0.0),
         test_after=_time(raw.get("test_after"), "test_after"),
