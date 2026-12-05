@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "snn_match"
 version = "0.1.0"
-description = "Tools for SNN similarity model project"
+description = "Siamese-network waveform similarity for earthquake catalogues: data download, cross-correlation, triplet datasets and training"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
@@ -19,10 +19,14 @@ dependencies = [
     "matplotlib>=3.5",
     "numpy",
     "h5py>=3.0",
-    "tensorflow>=2.12",
+    "torch>=2.0",
     "earthscope-sdk>=1.0",
     "earthscope-cli>=1.0",
 ]
+
+[project.optional-dependencies]
+notebook = ["jupyterlab", "ipykernel"]
+tensorflow = ["tensorflow>=2.12"]   # only for legacy/train_siamese_tensorflow.ipynb
 
 [project.scripts]
 snn-match = "snn_match.cli:main"

@@ -168,6 +168,12 @@ output    <outdir>/reports/
                                   (median, 90th and 99th percentiles), per-station
                                   box plots and cc vs. hypocentre separation
                                   (both on 50,000 random pairs per station)
+            cc_distribution_combined.png  one histogram of every cc value at every
+                                  station, with mean, median and the pos_cc line
+            cc_distribution_combined_log.png  the same with a log count axis
+            cc_summary.txt        all stations: # of unique events (and of those with a
+                                  cc >= pos_cc partner), # of cc computations, # of
+                                  snippets, mean / median cc, # of cc >= pos_cc
             cc_stations.csv       one row per station: pairs, events, median,
                                   90th percentile and max cc, pairs >= 0.8 / 0.9
             cc/<NET.STA>/         one report per station (pairs are always within

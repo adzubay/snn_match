@@ -172,11 +172,6 @@ def load_stations(path, stations=None) -> StationData:
     return data
 
 
-def load_station(path, netsta) -> StationData:
-    """One station's data (``load_stations(path, [netsta])``)."""
-    return load_stations(path, [netsta])
-
-
 def check_no_leakage(data: StationData) -> None:
     """Held-out (dev/test) windows must not appear in any training triplet, each split's
     queries must be windows of that split, no event may be in two splits, and no triplet or
@@ -272,75 +267,6 @@ def _cc_file(data: StationData, cc_values=None):
                             "(calculate-cc output)")
 
 
-def graded_triplets(data: StationData, per_anchor: int = 10, min_gap: float = 0.1,
-                    cc_floor: float = 0.2, bin_width: float = 0.1, seed: int = 0,
-                    cc_values=None, verbose: bool = True) -> StationData:
-    """The same data with ``triplets`` / ``cc_ap`` / ``cc_an`` replaced by triplets drawn from
-    the whole cc range, for a triplet loss whose margin grows with the cc gap.
-
-    create-dataset's triplets only cover the tails (cc >= pos_cc vs. cc < neg_cc), so nothing
-    teaches the order of the pairs in between. Here every pair of *training* windows at a
-    station with a cc in calculate-cc's cc_matrix.h5 is a candidate (``cc_values`` defaults to
-    cc/cc_matrix.h5 next to the dataset or one folder up; windows overlapping in time are left out, as in
-    create-dataset). For each training window as anchor, ``2 x per_anchor`` references are
-    drawn from its row with weights 1 / (number of its references in that ``bin_width`` cc
-    bin), so the rare high- and mid-cc partners are not swamped by the low-cc bulk. They are
-    paired up, the higher-cc one becoming the positive. A triplet is kept when
-    ``max(cc_ap, cc_floor) - max(cc_an, cc_floor) >= min_gap``: below ``cc_floor`` the cc is
-    mostly lag-search noise, so two low-cc references are never ordered against each other.
-
-    Held-out (dev/test) windows never appear, so ``check_no_leakage`` still holds. One
-    station's matrix is in memory at a time (float16).
-    """
-    from .cc import iter_cc
-
-    path = _cc_file(data, cc_values)
-    rng = np.random.default_rng(seed)
-    index = {(st, e): k for k, (st, e) in enumerate(zip(data.window_station, data.event_id))
-             if data.split[k] == "train"}
-    span = data.attrs.get("pre_pick", 0.0) + data.attrs.get("post_pick", 0.0)
-    triplets, cc_ap, cc_an = [], [], []
-    for s in iter_cc(path, stations=set(data.stations), dtype=np.float16):
-        idx = np.array([index.get((s.station, e), -1) for e in s.events], dtype=np.int64)
-        ok = np.flatnonzero(idx >= 0)
-        C = s.cc[np.ix_(ok, ok)]
-        del s
-        win, n = idx[ok], len(ok)
-        pt = data.p_time[win]
-        for a in range(n):
-            c = C[a].astype(np.float32)
-            valid = np.isfinite(c) & (np.abs(pt - pt[a]) >= span)   # also drops a itself
-            refs = np.flatnonzero(valid)
-            if len(refs) < 2:
-                continue
-            cf = np.maximum(c[refs], cc_floor)
-            b = np.floor((cf - cc_floor) / bin_width).astype(np.int64)
-            w = 1.0 / np.bincount(b)[b]
-            r = rng.choice(len(refs), size=(per_anchor, 2), p=w / w.sum())
-            c1, c2 = cf[r[:, 0]], cf[r[:, 1]]
-            good = np.abs(c1 - c2) >= min_gap
-            if not good.any():
-                continue
-            r, first = r[good], (c1 >= c2)[good]
-            p = refs[np.where(first, r[:, 0], r[:, 1])]
-            q = refs[np.where(first, r[:, 1], r[:, 0])]
-            triplets.append(np.column_stack([np.full(len(p), win[a]), win[p], win[q]]))
-            cc_ap.append(c[p])
-            cc_an.append(c[q])
-        del C
-    if not triplets:
-        raise RuntimeError("no graded triplets: no pairs of training windows with a cc found")
-    out = replace(data, triplets=np.concatenate(triplets).astype(np.int32),
-                  cc_ap=np.concatenate(cc_ap).astype(np.float32),
-                  cc_an=np.concatenate(cc_an).astype(np.float32))
-    if verbose:
-        gap = np.maximum(out.cc_ap, cc_floor) - np.maximum(out.cc_an, cc_floor)
-        print(f"graded triplets: {len(out.triplets):,} (dataset had {len(data.triplets):,}); "
-              f"cc gap (floored at {cc_floor:g}) median {np.median(gap):.2f}, 10-90% "
-              f"{np.percentile(gap, 10):.2f}-{np.percentile(gap, 90):.2f}")
-    return out
-
-
 def cc_gap_margin(data: StationData, rows, scale: float, cc_floor: float = 0.2) -> np.ndarray:
     """Per-triplet margin ``scale x (max(cc_ap, floor) - max(cc_an, floor))`` for ``rows``.
 
@@ -353,59 +279,10 @@ def cc_gap_margin(data: StationData, rows, scale: float, cc_floor: float = 0.2) 
 
 
 # ---------------------------------------------------------------------------
-# tf.data and cropping
+# Cropping and baselines (the TensorFlow versions are in legacy_tf.py)
 # ---------------------------------------------------------------------------
 def crop_length(npts: int, max_shift: int) -> int:
     return npts - 2 * max_shift
-
-
-def random_crop(x, max_shift: int, training: bool):
-    """Crop [B, npts, 3] to [B, npts - 2*max_shift, 3]: random offset in training, centred else.
-
-    The random offset (up to +-max_shift samples around the P-aligned centre) teaches the encoder
-    to tolerate small pick errors, like the lag search in calculate-cc.
-    """
-    import tensorflow as tf
-
-    if max_shift <= 0:
-        return x
-    n = tf.shape(x)[1] - 2 * max_shift
-    if not training:
-        return x[:, max_shift:max_shift + n]
-    b = tf.shape(x)[0]
-    off = tf.random.uniform([b], 0, 2 * max_shift + 1, dtype=tf.int32)
-    idx = off[:, None] + tf.range(n)[None, :]
-    return tf.gather(x, idx, batch_dims=1)
-
-
-def triplet_dataset(X, triplets, batch_size, shuffle=False, seed=0):
-    """tf.data of (anchor, positive, negative) batches gathered from X by index (no copies)."""
-    import tensorflow as tf
-
-    Xt = tf.constant(X)
-    T = tf.constant(triplets.astype(np.int32))
-    if shuffle:
-        # Permute the whole index array in one op per epoch (a fresh seed each iteration),
-        # instead of ds.shuffle(len(triplets)), which fills a ~1M-element buffer one element
-        # at a time at the start of every epoch.
-        ds = tf.data.Dataset.random(seed=seed, rerandomize_each_iteration=True).take(1)
-        ds = ds.flat_map(lambda s: tf.data.Dataset.from_tensor_slices(
-            tf.random.experimental.stateless_shuffle(T, seed=tf.stack([s, 0]))))
-    else:
-        ds = tf.data.Dataset.from_tensor_slices(T)
-    ds = ds.batch(batch_size)
-    ds = ds.map(lambda t: (tf.gather(Xt, t[:, 0]), tf.gather(Xt, t[:, 1]), tf.gather(Xt, t[:, 2])),
-                num_parallel_calls=tf.data.AUTOTUNE)
-    return ds.prefetch(tf.data.AUTOTUNE)
-
-
-def embed(encoder, X, max_shift: int, batch_size: int = 256) -> np.ndarray:
-    """Encodings of every window (centred crop), [n, emb_dim]."""
-    out = []
-    for i in range(0, len(X), batch_size):
-        xb = random_crop(X[i:i + batch_size], max_shift, training=False)
-        out.append(np.asarray(encoder(xb, training=False)))
-    return np.concatenate(out)
 
 
 def raw_vectors(X, max_shift: int) -> np.ndarray:
@@ -1217,18 +1094,6 @@ def _meta_path(path):
     return p.with_name(p.name + ".json")
 
 
-def save_encoder(encoder, path, data: StationData, settings: dict = None, history=None) -> None:
-    """Save the encoder (.keras) plus <path>.json: stations, dataset, input shape, settings, the
-    per-epoch training history (for load_history / plot_history) and the events it was trained
-    on (used by load_encoder to detect dev/test leakage)."""
-    from pathlib import Path
-
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    encoder.save(path)
-    write_encoder_meta(path, data, encoder.input_shape[1:], encoder.output_shape[-1],
-                       settings, history)
-
-
 def write_encoder_meta(path, data: StationData, input_shape, emb_dim, settings: dict = None,
                        history=None) -> None:
     """Write <path>.json next to a saved encoder (any framework): see save_encoder."""
@@ -1257,24 +1122,6 @@ def load_history(path):
     if not mp.is_file():
         return None
     return json.loads(mp.read_text()).get("history") or None
-
-
-def load_encoder(path, data: StationData, input_shape):
-    """Load a saved encoder and check it against these stations and dataset.
-
-    Raises if its input shape differs from ``input_shape`` (window length or MAX_SHIFT_S
-    changed). Warns if some loaded stations were not in its training data, or if it was trained
-    on events that are dev/test events here: its scores on those events would then be inflated.
-    """
-    import tensorflow as tf
-
-    encoder = tf.keras.models.load_model(path, compile=False)
-    have = tuple(encoder.input_shape[1:])
-    if have != tuple(input_shape):
-        raise ValueError(f"{path} takes input {have} but this dataset/notebook needs "
-                         f"{tuple(input_shape)} (window length or MAX_SHIFT_S differ)")
-    check_encoder_meta(path, data)
-    return encoder
 
 
 def check_encoder_meta(path, data: StationData) -> None:

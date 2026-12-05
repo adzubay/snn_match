@@ -6,7 +6,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 
 import numpy as np
-from obspy import UTCDateTime, read_inventory
+from obspy import read_inventory
 
 from .stations import staxml_path
 from .utils import get_client

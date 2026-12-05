@@ -1,7 +1,6 @@
 """report-sta, report-cat, report-wf and report-cc. All outputs go to ``<outdir>/reports/``."""
 
 import csv
-import json
 import logging
 import math
 from collections import defaultdict
@@ -582,6 +581,34 @@ def _plot_distribution(counts, box, sep, cc_s, png, title):
     plt.close(fig)
 
 
+def _plot_combined(counts, mean, pos_cc, n_snippets, n_stations, png, window, log_y=False):
+    """Single-panel cc histogram over every pair at every station (log count axis if log_y)."""
+    n = int(counts.sum())
+    coarse = counts.reshape(-1, 40).sum(axis=1)
+    edges = CC_EDGES[::40]
+    med = _hist_percentile(counts, 50)
+    n_pos = int(counts[np.searchsorted(CC_EDGES, pos_cc - 1e-9):].sum())
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.stairs(coarse, edges, fill=True, color="#3b6ea8")
+    lo = edges[:-1][coarse > 0].min() if n else 0.0
+    ax.set_xlim(min(0.0, lo), 1)
+    ax.axvline(med, color="k", ls="-", lw=1, label=f"median: {med:.3f}")
+    ax.axvline(mean, color="#e0a030", ls="--", lw=1.2, label=f"mean: {mean:.3f}")
+    ax.axvline(pos_cc, color="#d1495b", ls=":", lw=1.5,
+               label=f"pos_cc {pos_cc:g}: {n_pos:,} pairs ({100 * n_pos / max(n, 1):.2f}%)")
+    if log_y:
+        ax.set_yscale("log")
+        ax.set_ylim(bottom=0.8)
+    ax.set(xlabel="cross-correlation", ylabel="event pairs" + (" (log scale)" if log_y else ""),
+           title=f"All stations combined: {n:,} cc values, {n_snippets:,} snippets, "
+                 f"{n_stations} stations\n{window}")
+    ax.title.set_fontsize(9)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(png, dpi=150)
+    plt.close(fig)
+
+
 def _plot_examples(chosen, rows, events, params, title, png):
     """One column per pair, one row per component; event 2 shifted onto event 1."""
     ncol = len(chosen)
@@ -683,6 +710,8 @@ def report_cc(cfg) -> int:
     total = np.zeros(len(CC_EDGES) - 1, np.int64)
     box, all_sep, all_cc = {}, [], []
     n_missing = 0
+    n_snippets, cc_sum, n_pos = 0, 0.0, 0
+    all_events, pos_events = set(), set()
     summary = out / "cc_stations.csv"
     with open(summary, "w", newline="") as fh:
         w = csv.writer(fh)
@@ -704,6 +733,13 @@ def report_cc(cfg) -> int:
                 continue
             counts = np.histogram(vals, CC_EDGES)[0]
             total += counts
+            n_snippets += len(s.events)
+            cc_sum += float(vals.sum(dtype=np.float64))
+            n_pos += int((vals >= cfg.pos_cc).sum())
+            all_events.update(s.events)
+            hi = np.triu(s.cc >= cfg.pos_cc, 1)  # NaN compares False
+            pos_events.update(s.events[i] for i in np.nonzero(hi.any(0) | hi.any(1))[0])
+            del hi
             i, j = _sample_pairs(len(s.events), SAMPLE, rng)
             cc_s = s.cc[i, j]
             ok = np.isfinite(cc_s)
@@ -733,8 +769,27 @@ def report_cc(cfg) -> int:
     _plot_distribution(total, box, np.concatenate(all_sep), np.concatenate(all_cc), png,
                        "All stations")
     log.info("Wrote %s (overview of %d stations)", png, len(box))
-    ge = lambda t: int(total[np.searchsorted(CC_EDGES, t - 1e-9):].sum())
-    log.info("cc over %d pairs at %d stations: median %.3f, 90th pct %.3f; %d pairs >= 0.8, "
-             "%d >= 0.9", total.sum(), len(box), _hist_percentile(total, 50),
-             _hist_percentile(total, 90), ge(0.8), ge(0.9))
+    n_cc = int(total.sum())
+    mean, med = cc_sum / n_cc, _hist_percentile(total, 50)
+    png = out / "cc_distribution_combined.png"
+    _plot_combined(total, mean, cfg.pos_cc, n_snippets, len(box), png, window)
+    log.info("Wrote %s (cc histogram of all stations combined)", png)
+    png = out / "cc_distribution_combined_log.png"
+    _plot_combined(total, mean, cfg.pos_cc, n_snippets, len(box), png, window, log_y=True)
+    log.info("Wrote %s (same, log count axis)", png)
+
+    lines = [
+        f"stations:                 {len(box)}",
+        f"events (unique):          {len(all_events)}",
+        f"events w/ pos_cc partner: {len(pos_events)} "
+        f"({100 * len(pos_events) / len(all_events):.2f}%)",
+        f"waveform snippets:        {n_snippets}",
+        f"cc computations (pairs):  {n_cc}",
+        f"mean cc:                  {mean:.4f}",
+        f"median cc:                {med:.4f}",
+        f"cc >= pos_cc ({cfg.pos_cc:g}):      {n_pos} ({100 * n_pos / n_cc:.3f}%)",
+    ]
+    summary_txt = out / "cc_summary.txt"
+    summary_txt.write_text("\n".join(lines) + "\n")
+    log.info("cc summary (all stations) -> %s\n  %s", summary_txt, "\n  ".join(lines))
     return 0

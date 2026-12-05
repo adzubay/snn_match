@@ -1,5 +1,21 @@
-train1/
+# Python / packaging
 __pycache__/
 *.egg-info/
+build/
+dist/
+
+# Editors, OS, Jupyter
 .idea/
+.vscode/
+.DS_Store
+.ipynb_checkpoints/
+
+# Data and model outputs: downloaded waveforms, catalogues, cc matrices, datasets, encoders, reports
 output/
+train1/
+assess_validation/
+*.h5
+*.mseed
+*.pt
+*.keras
+*.zip

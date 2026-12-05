@@ -1,4 +1,4 @@
-"""PyTorch counterparts of the TensorFlow pieces of snn_match.training, for train_siamese_torch.ipynb.
+"""PyTorch training pieces for train_siamese_torch.ipynb (cropping, batching, training, I/O).
 
 Loading, leakage checks, evaluation and plots are framework-free and stay in snn_match.training;
 this module only replaces the cropping, batching, training loop, embedding and checkpoint I/O.
@@ -13,7 +13,6 @@ import time
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 
 def pick_device(prefer: str = None) -> torch.device:
@@ -37,7 +36,7 @@ def _sync(device):
 def random_crop(x, max_shift: int, training: bool, generator=None):
     """Crop [B, npts, 3] to [B, npts - 2*max_shift, 3]: random offset in training, centred else.
 
-    Same as snn_match.training.random_crop: each window gets its own offset of up to
+    Same as snn_match.legacy_tf.random_crop: each window gets its own offset of up to
     +-max_shift samples around the P-aligned centre.
     """
     if max_shift <= 0:
@@ -242,7 +241,7 @@ def summary(encoder) -> None:
 
 def save_encoder(encoder, path, data, settings: dict = None, history=None) -> None:
     """Save the encoder (.pt: its constructor config + weights) and the same <path>.json as the
-    Keras version (snn_match.training.save_encoder). ``encoder.config`` must hold the keyword
+    Keras version (snn_match.legacy_tf.save_encoder). ``encoder.config`` must hold the keyword
     arguments that rebuild it, including ``input_shape`` and ``emb_dim``."""
     from pathlib import Path
 

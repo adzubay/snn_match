@@ -1,7 +1,6 @@
 """fetch-sta / fetch-sta-rand / remove-sta: download and edit station metadata (StationXML)."""
 
 import logging
-import re
 from pathlib import Path
 
 from .utils import get_client
